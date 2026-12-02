@@ -301,7 +301,7 @@ cancho's native backend writes a 32-bit rotation as one `ror` only when it can p
 shifts, an `or` and a mask. cancho's own library cuts the word to 32 bits first (`let w = mask32(x)`), which proves
 the rotation, and the backend then reads past the cut, so it costs no instruction (cancho #966). `rotr32` here does
 the same **[choice]**. Every word it is given is already in `[0, 0xffffffff]` (the running words and the schedule
-are masked when written, section 7's state), so the cut changes no answer; it is an `and` with a constant and adds
+are masked when written, and a block's words are four bytes; the state's layout is at the top of `src/sha256.cho`), so the cut changes no answer; it is an `and` with a constant and adds
 no branch. The LLVM backend is not asked to gain anything.
 
 What will say it is right: the `sha256` tests (FIPS 180-4 and the streaming cases) and the whole gate, unchanged;
@@ -309,3 +309,22 @@ the count of `ror` of a 32-bit register in the bare object built with `--backend
 instructions a hash of 16 KiB executes natively on x86-64 (valgrind), before and after, with a compiler that has
 #966. The pin in `cancho.toml` does not move: the change is text any compiler takes, and gains only with one that
 has #966.
+
+**Measured** (Linux x86-64, cancho at `8ba8295`, which has #966; the same compiler before and after, only `rotr32` changed;
+scripts in the commit message). Instructions a digest of 16 KiB executes, under valgrind (callgrind's total for 11
+digests less that for 1, over 10), the program's output the same:
+
+| backend | before | after | |
+|---|---|---|---|
+| native | 5,905,172 | 4,276,817 | −27.6 % |
+| LLVM | 1,934,833 | 1,540,080 | −20.4 % |
+
+In the x86-64 programs, rotations of a 32-bit register go from 0 to 10 natively and from 0 to 9 by clang (`objdump -d`). The bare probe (`tests/probes/bare.cho`, the example's shell and the
+package, `--target aarch64-none-elf --backend native --emit obj`): `ror` of a 32-bit register 22 → **32**, the ten of
+SHA-256's round and schedule added to ChaCha20's 22, and 35,971 → 35,942 instructions. Not run on a board, and the time
+on one is not measured.
+
+The `sha256` tests pass with both backends. A cut of 31 bits or of 16 in place of 32 fails all five, natively.
+**Dropping the cut is caught by no test**: it changes no answer, only the code, and the gate builds with the pinned
+compiler, which has no `rotate` pass to count. It would show as the count above going back to 22.
+
