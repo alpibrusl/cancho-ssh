@@ -293,3 +293,19 @@ are the checks their author thought of; the survivor is what that is worth.
   padding is encrypted and its content is not observable.
 - **`examples/sshd` serves one connection at a time**, on the loopback address, and runs a shell of five commands.
   It is a test host. A server for people needs processes and terminals, which is another program.
+
+## 11. SHA-256's rotation, one instruction
+
+cancho's native backend writes a 32-bit rotation as one `ror` only when it can prove the word is below 2^32
+(cancho `docs/native-backend.md` sections 33 and 34): a word read out of a slice is not, so `rotr32` here is two
+shifts, an `or` and a mask. cancho's own library cuts the word to 32 bits first (`let w = mask32(x)`), which proves
+the rotation, and the backend then reads past the cut, so it costs no instruction (cancho #966). `rotr32` here does
+the same **[choice]**. Every word it is given is already in `[0, 0xffffffff]` (the running words and the schedule
+are masked when written, section 7's state), so the cut changes no answer; it is an `and` with a constant and adds
+no branch. The LLVM backend is not asked to gain anything.
+
+What will say it is right: the `sha256` tests (FIPS 180-4 and the streaming cases) and the whole gate, unchanged;
+the count of `ror` of a 32-bit register in the bare object built with `--backend native`, 0 before; and the
+instructions a hash of 16 KiB executes natively on x86-64 (valgrind), before and after, with a compiler that has
+#966. The pin in `cancho.toml` does not move: the change is text any compiler takes, and gains only with one that
+has #966.
