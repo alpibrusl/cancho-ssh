@@ -347,6 +347,144 @@ fn test_a_wrong_guess_is_passed_over_once() -> [] int {
     return 0;
 }
 
+// The hybrid's share (`mlkem768x25519-sha256`) into `m`: the message number, a string of `n` bytes that are an
+// encapsulation key of zeros (every coefficient reduced) and then X25519's base point; answers the payload's length.
+fn hybrid_share[&o](m: &!o [byte], n: int) -> [] int {
+    var k = 0;
+    while k < len(m) {
+        m[k] = byte_of(0);
+        k = k + 1;
+    }
+    wire.put_byte(m, 0, 30);
+    wire.put_u32(m, 1, n);
+    if n >= 1216 {
+        m[5 + 1184] = byte_of(9);
+    }
+    return 5 + n;
+}
+
+// A server that has read a KEXINIT offering `kex`.
+fn agreed[&i, &b, &k](ints: &!i [int], bytes: &!b [byte], kex: &k [byte], follows: int) -> [] int {
+    var fed = 0;
+    region r {
+        let m = alloc_slice[r](512, byte_of(0));
+        begin(ints, bytes);
+        ssh.feed(ints, bytes, "SSH-2.0-t\r\n");
+        let n = kexinit(m, kex, "ssh-ed25519", follows);
+        fed = feed_packet(ints, bytes, m[0..n]);
+    }
+    return fed;
+}
+
+fn test_a_hybrid_key_share_of_the_wrong_length_is_refused() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let m = alloc_slice[r](2048, byte_of(0));
+        agreed(ints, bytes, "mlkem768x25519-sha256", 0);
+        var n = hybrid_share(m, 1215);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+        agreed(ints, bytes, "mlkem768x25519-sha256", 0);
+        n = hybrid_share(m, 1217);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+        // The share of the other exchange, where the hybrid was agreed, and the hybrid's where it was not.
+        agreed(ints, bytes, "mlkem768x25519-sha256,curve25519-sha256", 0);
+        n = hybrid_share(m, 32);
+        m[5] = byte_of(9);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+        agreed(ints, bytes, "curve25519-sha256,mlkem768x25519-sha256", 0);
+        n = hybrid_share(m, 1216);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+    }
+    return 0;
+}
+
+// FIPS 203 section 7.2: an encapsulation key with a coefficient of 3,329 or more is not a key. The first twelve
+// bits here are 3,329.
+fn test_a_hybrid_key_share_with_a_coefficient_not_reduced_is_refused() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let m = alloc_slice[r](2048, byte_of(0));
+        agreed(ints, bytes, "mlkem768x25519-sha256", 0);
+        let n = hybrid_share(m, 1216);
+        m[5] = byte_of(1);
+        m[6] = byte_of(13);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+        test.assert(ends_with_disconnect(ints, bytes));
+    }
+    return 0;
+}
+
+// ML-KEM's half does not excuse X25519's: a point of low order is refused in the hybrid too.
+fn test_a_hybrid_key_share_of_low_order_is_refused() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let m = alloc_slice[r](2048, byte_of(0));
+        agreed(ints, bytes, "mlkem768x25519-sha256", 0);
+        let n = hybrid_share(m, 1216);
+        m[5 + 1184] = byte_of(0);
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.bad_key_share());
+    }
+    return 0;
+}
+
+// A good hybrid share is answered: a reply of 1,267 bytes (the host key, a ciphertext and an X25519 key, the
+// signature), then NEWKEYS.
+fn test_a_good_hybrid_key_share_is_answered_with_the_reply_and_newkeys() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let m = alloc_slice[r](2048, byte_of(0));
+        agreed(ints, bytes, "mlkem768x25519-sha256,curve25519-sha256", 0);
+        ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+        let n = hybrid_share(m, 1216);
+        test.assert(feed_packet(ints, bytes, m[0..n]) > 0);
+        test.assert_eq(ssh.failure(ints), 0);
+        let out = ssh.pending(ints, bytes);
+        test.assert_eq(int_of(out[5]), 31);
+        test.assert_eq(wire.u32_at(out, 0) - int_of(out[4]) - 1, 1267);
+        // The string after the host key's (4 + 51 bytes) is this server's share: 1,088 and 32.
+        test.assert_eq(wire.u32_at(out, 5 + 1 + 55), 1120);
+        let second = 4 + wire.u32_at(out, 0);
+        test.assert_eq(int_of(out[second + 5]), 21);
+        test.assert_eq(second + 4 + wire.u32_at(out, second), len(out));
+        test.assert_eq(feed_packet(ints, bytes, m[0..n]), wire.unexpected_message());
+    }
+    return 0;
+}
+
+// The client's order decides the exchange, and this server's first name decides whether a guess was right
+// (RFC 4253 section 7.1). A client that lists `curve25519-sha256` first and guesses it gets that exchange, and its
+// guessed share is passed over all the same, because this server's first name is the hybrid: Dropbear's client
+// does this, and sends its share again.
+fn test_a_guess_of_the_second_name_is_passed_over_and_the_first_of_the_client_is_agreed() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        test.assert(agreed(ints, bytes, "curve25519-sha256,mlkem768x25519-sha256", 1) > 0);
+        ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+        let share = alloc_slice[r](37, byte_of(0));
+        share[0] = byte_of(30);
+        share[4] = byte_of(32);
+        share[5] = byte_of(9);
+        test.assert(feed_packet(ints, bytes, share) > 0);
+        test.assert_eq(len(ssh.pending(ints, bytes)), 0);
+        test.assert(feed_packet(ints, bytes, share) > 0);
+        test.assert_eq(ssh.failure(ints), 0);
+        test.assert_eq(int_of(ssh.pending(ints, bytes)[5]), 31);
+        // The hybrid guessed, by a client that lists it first: the guess is right and is answered.
+        test.assert(agreed(ints, bytes, "mlkem768x25519-sha256,curve25519-sha256", 1) > 0);
+        ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+        let m = alloc_slice[r](2048, byte_of(0));
+        let n = hybrid_share(m, 1216);
+        test.assert(feed_packet(ints, bytes, m[0..n]) > 0);
+        test.assert_eq(int_of(ssh.pending(ints, bytes)[5]), 31);
+    }
+    return 0;
+}
+
 fn test_strict_key_exchange_refuses_a_packet_before_kexinit() -> [] int {
     region r {
         let ints = alloc_slice[r](ssh.ints_len(), 0);

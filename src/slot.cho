@@ -295,6 +295,11 @@ pub fn f_channel_open() -> [] int {
     return 1024;
 }
 
+// The key exchange agreed is the hybrid, `mlkem768x25519-sha256`; clear, it is `curve25519-sha256`.
+pub fn f_hybrid() -> [] int {
+    return 2048;
+}
+
 pub fn has[&i](ints: &i [int], flag: int) -> [] bool {
     return ints[i_flags()] & flag != 0;
 }

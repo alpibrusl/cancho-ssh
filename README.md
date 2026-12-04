@@ -28,11 +28,11 @@ what is not done.
 
 ## What it speaks
 
-One algorithm of each kind and a second cipher, all of them already in cancho's standard library:
+One algorithm of each kind, a second cipher and a second key exchange, all of them already in cancho's standard library:
 
 | | |
 |---|---|
-| key exchange | `curve25519-sha256` |
+| key exchange | `mlkem768x25519-sha256` (ML-KEM-768 with X25519, what OpenSSH 10 prefers), `curve25519-sha256` |
 | host key | `ssh-ed25519` |
 | cipher | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` |
 | user authentication | `publickey`, with `ssh-ed25519` keys |

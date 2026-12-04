@@ -49,6 +49,10 @@ connection as it has room. With SSH between, the same function becomes the loop 
   `ssh.ints_len()` words (386, so 3,088 bytes) and `ssh.bytes_len(4096)` bytes (9,296), or 17,488 for packets of 8,192. A
   region is one 64 KiB chunk, so both fit beside what is there; if they come not to, a second region inside the
   first is the way.
+- **The hybrid key exchange** (`mlkem768x25519-sha256`, [`design.md`](design.md) section 3) asks nothing more of
+  the glue: the same calls, the same two slices. While an exchange runs the package takes a region of about 20 KB
+  of its own, so the kernel needs one more 64 KiB chunk free at that moment, and the generator is drawn from for 32
+  more bytes. A client's first packet is 1,216 bytes longer, which at a window of 256 bytes is five more segments.
 - **Authority.** The package holds no capability and `session` holds none **[read]**, so `./authority.sh` should
   still say "as recorded". That is the kernel's check to run, and a difference is a finding.
 - **The window is 256 bytes.** A connection's inbox is `tcp_inbox()` = 256 bytes and its window is the room in it

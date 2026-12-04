@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Runs the package as built for `aarch64-none-elf`, and logs in to it with OpenSSH's client.
+"""Runs the package as built for `aarch64-none-elf`, and logs in to it with OpenSSH's client, and with asyncssh over
+the hybrid key exchange where asyncssh has it (the AArch64 code of `std.mlkem` is run by nothing else here).
 
     CANCHO=/path/to/cancho python3 scripts/bare_run.py
 
@@ -51,6 +52,10 @@ def main():
         obj = os.path.join(work, "bare.o")
         exe = os.path.join(work, "bare")
         subprocess.run([cancho(), "build", *bare_sources(), "--std", "--target", "aarch64-none-elf", "--emit", "obj", "-o", obj], check=True)
+        # The bare runtime has a heap of its own since cancho's freestanding.md section 8 (`malloc`, `free` and `calloc`
+        # over the link's heap). The object keeps them to itself here, as a kernel has no other; the C library that
+        # `board.c` stands on has its own.
+        subprocess.run([gcc.replace("-gcc", "-objcopy"), "-L", "malloc", "-L", "free", "-L", "calloc", obj], check=True)
         subprocess.run([gcc, "-static", "-O1", "-o", exe, os.path.join(ROOT, "tests", "probes", "board.c"), obj], check=True)
 
         identity = os.path.join(work, "id")
@@ -64,7 +69,13 @@ def main():
             f.write(seed + public + allowed)
         blob = b"\0\0\0\x0bssh-ed25519\0\0\0 " + public
 
-        def session(name, args, stdin, want_status, want_out):
+        def openssh(port, known, args, stdin):
+            r = subprocess.run(["ssh", "-F", "none", "-p", str(port), "-i", identity, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+                                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known,
+                                "-o", "GlobalKnownHostsFile=/dev/null", *args], input=stdin, capture_output=True, timeout=120)
+            return r.returncode, r.stdout, r.stderr[-400:]
+
+        def session(name, args, stdin, want_status, want_out, client=openssh):
             port = free_port()
             known = os.path.join(work, "known_hosts")
             with open(known, "w") as f:
@@ -78,15 +89,15 @@ def main():
                         check(name, False, "the board did not start")
                         return
                     time.sleep(0.02)
-                r = subprocess.run(["ssh", "-F", "none", "-p", str(port), "-i", identity, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-                                    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + known,
-                                    "-o", "GlobalKnownHostsFile=/dev/null", *args], input=stdin, capture_output=True, timeout=120)
+                try:
+                    got = client(port, known, args, stdin)
+                except Exception as e:  # a client that could not log in is a check that failed, not a script that did
+                    got = (None, b"", repr(e).encode())
                 try:
                     status = board.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     status = "still running"
-                check(name, r.returncode == want_status and r.stdout == want_out and status == 0,
-                      repr((r.returncode, r.stdout, r.stderr[-400:], status)))
+                check(name, got[0] == want_status and got[1] == want_out and status == 0, repr((got, status)))
             finally:
                 if board.poll() is None:
                     board.kill()
@@ -98,6 +109,32 @@ def main():
         session("it does the same over AES-256-GCM", ["-o", "Ciphers=aes256-gcm@openssh.com", "root@127.0.0.1", "echo", "gcm"], b"", 0, b"gcm\n")
         lines = b"".join(b"echo line %05d\n" % i for i in range(3000))
         session("it survives re-keying", ["-T", "-o", "RekeyLimit=16K", "root@127.0.0.1"], lines, 0, b"".join(b"line %05d\n" % i for i in range(3000)))
+
+        # ML-KEM on AArch64: the only place the code LLVM makes of `std.mlkem` for this target is run. The other end
+        # is asyncssh, whose ML-KEM is OpenSSL's.
+        hybrid = "mlkem768x25519-sha256"
+        try:
+            import asyncio
+            import asyncssh
+            if hybrid.encode() not in asyncssh.kex.get_kex_algs():
+                asyncssh = None
+        except ImportError:
+            asyncssh = None
+        if asyncssh is None:
+            if os.environ.get("INTEROP_NEED_HYBRID"):
+                check("asyncssh with %s is installed" % hybrid, False)
+            else:
+                print("skip the hybrid on the bare object: needs asyncssh with %s" % hybrid)
+        else:
+            def with_asyncssh(port, known, args, stdin):
+                async def run():
+                    async with asyncssh.connect("127.0.0.1", port=port, username="root", client_keys=[identity], known_hosts=known,
+                                                kex_algs=[hybrid], agent_path=None, config=None) as conn:
+                        r = await conn.run(" ".join(args), check=False)
+                        return r.exit_status, r.stdout.encode(), b""
+                return asyncio.run(asyncio.wait_for(run(), 60))
+
+            session("it agrees %s with asyncssh and runs a command" % hybrid, ["echo", "after", "the", "hybrid"], b"", 0, b"after the hybrid\n", with_asyncssh)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("%d failed" % len(failed) if failed else "all passed")

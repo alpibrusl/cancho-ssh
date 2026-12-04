@@ -1,6 +1,7 @@
 edition 7;
 module ssh_kex;
 import std.ed25519;
+import std.mlkem;
 import std.x25519;
 import ssh_cipher as cipher;
 import ssh_sha256 as sha;
@@ -8,19 +9,59 @@ import ssh_slot as slot;
 import ssh_wire as wire;
 
 // `ssh_kex` -- the key exchange (RFC 4253 sections 7 and 8, RFC 8731, RFC 5656 section 4): KEXINIT both ways,
-// `curve25519-sha256`, the exchange hash signed with the host key, the keys of the two ciphers, NEWKEYS, and OpenSSH's
-// strict key exchange. The first exchange and a re-key the client starts are the same code.
+// `curve25519-sha256` or the hybrid `mlkem768x25519-sha256`, the exchange hash signed with the host key, the keys of
+// the two ciphers, NEWKEYS, and OpenSSH's strict key exchange. The first exchange and a re-key the client starts are
+// the same code.
 //
-// The ephemeral secret, the shared secret and the keys are secret. The shared secret's leading zero bytes decide
-// the length of its `mpint` (`wire.mpint_shape`), as the encoding requires of every implementation; nothing else
-// here depends on a secret's value.
+// The hybrid (draft-ietf-sshm-mlkem-hybrid-kex, and OpenSSH's `kexmlkem768x25519.c`, which is what it is tried
+// against): the client's share is an ML-KEM-768 encapsulation key and then an X25519 key, 1,216 bytes; this server
+// encapsulates to the first and answers the ciphertext and then its own X25519 key, 1,120 bytes; the shared secret is
+// SHA-256 of ML-KEM's secret and then X25519's, and goes into the hashes as a string. A server has no ML-KEM key:
+// it only encapsulates, with 32 bytes from the generator its X25519 secret comes from.
+//
+// The ephemeral secret, the coins, the shared secret and the keys are secret. With `curve25519-sha256` the shared
+// secret's leading zero bytes decide the length of its `mpint` (`wire.mpint_shape`), as the encoding requires of
+// every implementation; nothing else here depends on a secret's value.
 
 pub fn identification() -> [] &static [byte] {
     return "SSH-2.0-cancho_0.1";
 }
 
 fn kex_names() -> [] &static [byte] {
-    return "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com";
+    return "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com";
+}
+
+fn kex_name_hybrid() -> [] &static [byte] {
+    return "mlkem768x25519-sha256";
+}
+
+// The client's share of the hybrid: an encapsulation key, then an X25519 key.
+fn hybrid_share_len() -> [] int {
+    return mlkem.ek_len() + 32;
+}
+
+// The key exchange a client that lists `names` gets: the first of its names that this server has (RFC 4253
+// section 7.1: the client's order decides). 2 the hybrid, 1 `curve25519-sha256` by either name, 0 none.
+fn kex_of[&l](names: &l [byte]) -> [] int {
+    var chosen = 0;
+    var from = 0;
+    var i = 0;
+    while i <= len(names) && chosen == 0 {
+        var at_end = i == len(names);
+        if !at_end {
+            at_end = int_of(names[i]) == ',';
+        }
+        if at_end {
+            if wire.equal(names[from..i], kex_name_hybrid()) {
+                chosen = 2;
+            } else if wire.equal(names[from..i], kex_name()) || wire.equal(names[from..i], kex_name_libssh()) {
+                chosen = 1;
+            }
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    return chosen;
 }
 
 fn kex_name() -> [] &static [byte] {
@@ -122,6 +163,7 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     var agreed = true;
     var strict = false;
     var guess_right = true;
+    var which = 0;
     var p = 17;
     var list = 0;
     var whole = n >= 17;
@@ -132,12 +174,15 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
         } else {
             let names = bytes[at + p + 4..at + p + 4 + l];
             if list == 0 {
-                if !wire.listed(names, kex_name()) && !wire.listed(names, kex_name_libssh()) {
+                which = kex_of(names);
+                if which == 0 {
                     agreed = false;
                 }
                 strict = wire.listed(names, "kex-strict-c-v00@openssh.com");
-                let guess = wire.first_name(names);
-                if !wire.equal(guess, kex_name()) && !wire.equal(guess, kex_name_libssh()) {
+                // A guess is right when the client's first name is this server's first (RFC 4253 section 7.1: "server
+                // and client have different preferred algorithm" is a wrong guess, even when the name is one both
+                // have). A client that guesses `curve25519-sha256` sends its share again, and the first is passed over.
+                if !wire.equal(wire.first_name(names), kex_name_hybrid()) {
                     guess_right = false;
                 }
             }
@@ -188,6 +233,11 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     if guessed && !guess_right {
         slot.set_flag(ints, slot.f_skip_guess());
     }
+    if which == 2 {
+        slot.set_flag(ints, slot.f_hybrid());
+    } else {
+        slot.clear_flag(ints, slot.f_hybrid());
+    }
     if !slot.has(ints, slot.f_kexinit_sent()) {
         let sent = send_kexinit(ints, bytes);
         if sent < 0 {
@@ -220,17 +270,25 @@ fn hash_mpint[&st, &k](st: &!st [int], k: &k [byte]) -> [] int {
     return sha.update(st, k[skip..len(k)]);
 }
 
+// The shared secret `k` into the hash: a string for the hybrid, an `mpint` otherwise.
+fn hash_secret[&st, &k](st: &!st [int], k: &k [byte], hybrid: bool) -> [] int {
+    if hybrid {
+        return hash_string(st, k);
+    }
+    return hash_mpint(st, k);
+}
+
 // The 64-byte key for `letter` (RFC 4253 section 7.2): HASH(K || H || letter || session_id), then
 // HASH(K || H || the first half).
-fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], h: &h [byte], session: &s [byte], letter: int, out: &!o [byte]) -> [] int {
+fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], session: &s [byte], letter: int, out: &!o [byte]) -> [] int {
     sha.init(st);
-    hash_mpint(st, k);
+    hash_secret(st, k, hybrid);
     sha.update(st, h);
     sha.update_byte(st, letter);
     sha.update(st, session);
     sha.final(st, out[0..32]);
     sha.init(st);
-    hash_mpint(st, k);
+    hash_secret(st, k, hybrid);
     sha.update(st, h);
     sha.update(st, out[0..32]);
     return sha.final(st, out[32..64]);
@@ -238,14 +296,14 @@ fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], h: &h [byte], sessi
 
 // The key of one direction, into the 64 bytes at `at`. ChaCha20-Poly1305: the 64 bytes of `key_letter`. AES-GCM:
 // 32 bytes of `key_letter`, then at 32 the 12-byte nonce, which is the first 12 bytes of `iv_letter`.
-fn next_key[&st, &k, &h, &b](st: &!st [int], k: &k [byte], h: &h [byte], bytes: &!b [byte], iv_letter: int, key_letter: int, which: int, at: int) -> [] int {
+fn next_key[&st, &k, &h, &b](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], bytes: &!b [byte], iv_letter: int, key_letter: int, which: int, at: int) -> [] int {
     region r {
         let session = alloc_slice[r](32, byte_of(0));
         let made = alloc_slice[r](64, byte_of(0));
         copy_into(session, bytes[slot.b_session_id()..slot.b_session_id() + 32]);
-        derive(st, k, h, session, key_letter, bytes[at..at + 64]);
+        derive(st, k, hybrid, h, session, key_letter, bytes[at..at + 64]);
         if which == slot.cipher_gcm() {
-            derive(st, k, h, session, iv_letter, made);
+            derive(st, k, hybrid, h, session, iv_letter, made);
             copy_into(bytes[at + 32..at + 44], made[0..12]);
             slot.zero(bytes, at + 44, 20);
             slot.zero(made, 0, 64);
@@ -266,48 +324,84 @@ fn install[&i, &b](ints: &!i [int], bytes: &!b [byte], from: int, to: int, which
     return 0;
 }
 
-// The client's key share (`SSH_MSG_KEX_ECDH_INIT`), the payload of `n` bytes at `at`: this server's share, the
-// exchange hash and its signature, the reply and NEWKEYS, and the new keys. The reply and NEWKEYS go out under the
-// keys in use; what follows them is under the new one.
+// The hybrid's part of an exchange: encapsulates to the encapsulation key at the front of the client's `share`,
+// with `coins` (32 secret bytes), the ciphertext into the front of `mine`, and makes of `k` (X25519's secret) the
+// hybrid's: SHA-256 of ML-KEM's secret and then `k`. A key ML-KEM refuses (a coefficient not reduced) is a bad key share.
+fn encapsulate[&c, &s, &m, &k, &st](coins: &c [byte], share: &s [byte], mine: &!m [byte], k: &!k [byte], st: &!st [int]) -> [] int {
+    var result = 0;
+    region r {
+        let kem = alloc_slice[r](mlkem.secret_len(), byte_of(0));
+        let work = alloc_slice[r](mlkem.work_len(), 0);
+        if mlkem.encapsulate(share[0..mlkem.ek_len()], coins, mine[0..mlkem.ct_len()], kem, work) != mlkem.ok() {
+            result = wire.bad_key_share();
+        } else {
+            sha.init(st);
+            sha.update(st, kem);
+            sha.update(st, k);
+            sha.final(st, k);
+            sha.forget(st);
+        }
+        slot.zero(kem, 0, len(kem));
+    }
+    return result;
+}
+
+// The client's key share (`SSH_MSG_KEX_ECDH_INIT`, and the hybrid's `SSH_MSG_KEX_HYBRID_INIT`, the same number), the
+// payload of `n` bytes at `at`: this server's share, the exchange hash and its signature, the reply and NEWKEYS, and
+// the new keys. The reply and NEWKEYS go out under the keys in use; what follows them is under the new one.
 pub fn on_ecdh_init[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
     if ints[slot.i_kex()] != slot.kex_wait_ecdh() {
         return wire.unexpected_message();
     }
-    if wire.string_len(bytes[at..at + n], 1) != 32 || n != 37 {
+    let hybrid = slot.has(ints, slot.f_hybrid());
+    // The client's share is `theirs` bytes, its X25519 key the last 32 of them; this server's is `ours`, the same.
+    var theirs = 32;
+    var ours = 32;
+    if hybrid {
+        theirs = hybrid_share_len();
+        ours = mlkem.ct_len() + 32;
+    }
+    if wire.string_len(bytes[at..at + n], 1) != theirs || n != 5 + theirs {
         return wire.bad_key_share();
     }
     var result = 0;
     region r {
         let secret = alloc_slice[r](32, byte_of(0));
-        let mine = alloc_slice[r](32, byte_of(0));
+        let coins = alloc_slice[r](mlkem.coins_len(), byte_of(0));
+        let mine = alloc_slice[r](ours, byte_of(0));
         let k = alloc_slice[r](32, byte_of(0));
         let h = alloc_slice[r](32, byte_of(0));
         let sig = alloc_slice[r](64, byte_of(0));
         let host_key = alloc_slice[r](51, byte_of(0));
-        let reply = alloc_slice[r](192, byte_of(0));
+        let reply = alloc_slice[r](160 + ours, byte_of(0));
         let work = alloc_slice[r](sha.state_len(), 0);
         cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], secret);
-        x25519.public_key(secret, mine);
-        if x25519.scalarmult(secret, bytes[at + 5..at + 37], k) != 0 {
+        x25519.public_key(secret, mine[ours - 32..ours]);
+        if x25519.scalarmult(secret, bytes[at + 5 + theirs - 32..at + 5 + theirs], k) != 0 {
             result = wire.bad_key_share();
         }
         slot.zero(secret, 0, 32);
+        if result == 0 && hybrid {
+            cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], coins);
+            result = encapsulate(coins, bytes[at + 5..at + 5 + theirs], mine, k, work);
+            slot.zero(coins, 0, len(coins));
+        }
         if result == 0 {
             var q = wire.put_string(host_key, 0, host_key_name());
             q = wire.put_string(host_key, q, bytes[slot.b_host_public()..slot.b_host_public() + 32]);
             let st = ints[slot.i_sha()..slot.i_sha() + sha.state_len()];
             hash_string(st, host_key);
-            hash_string(st, bytes[at + 5..at + 37]);
+            hash_string(st, bytes[at + 5..at + 5 + theirs]);
             hash_string(st, mine);
-            hash_mpint(st, k);
+            hash_secret(st, k, hybrid);
             sha.final(st, h);
             sha.forget(st);
             if !slot.has(ints, slot.f_first_kex_done()) {
                 copy_into(bytes[slot.b_session_id()..slot.b_session_id() + 32], h);
             }
             ed25519.sign_with_public(bytes[slot.b_seed()..slot.b_seed() + 32], bytes[slot.b_host_public()..slot.b_host_public() + 32], h, sig);
-            next_key(work, k, h, bytes, 'A', 'C', ints[slot.i_next_read_cipher()], slot.b_next_read());
-            next_key(work, k, h, bytes, 'B', 'D', ints[slot.i_next_write_cipher()], slot.b_next_write());
+            next_key(work, k, hybrid, h, bytes, 'A', 'C', ints[slot.i_next_read_cipher()], slot.b_next_read());
+            next_key(work, k, hybrid, h, bytes, 'B', 'D', ints[slot.i_next_write_cipher()], slot.b_next_write());
             sha.forget(work);
             slot.zero(k, 0, 32);
             var p = wire.put_byte(reply, 0, wire.msg_kex_ecdh_reply());

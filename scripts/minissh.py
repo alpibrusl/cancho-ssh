@@ -1,7 +1,7 @@
 """A small SSH client that can misbehave: the tool of `scripts/hostile.py`.
 
-It speaks what `examples/sshd` speaks (curve25519-sha256, ssh-ed25519, and either chacha20-poly1305@openssh.com or
-aes256-gcm@openssh.com) with Python's
+It speaks what `examples/sshd` speaks (curve25519-sha256 or mlkem768x25519-sha256, ssh-ed25519, and either
+chacha20-poly1305@openssh.com or aes256-gcm@openssh.com) with Python's
 `cryptography`, and every step can be done wrongly on purpose: a packet can be sent with a changed bit, a signature
 made with another key, a message sent where it may not be. It is written from the RFCs and OpenSSH's PROTOCOL files,
 independently of the cancho code, so the two agreeing is evidence about both.
@@ -13,6 +13,10 @@ import struct
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+try:
+    from cryptography.hazmat.primitives.asymmetric import mlkem
+except ImportError:  # a `cryptography` older than its ML-KEM: the hybrid's cases say so and are not run
+    mlkem = None
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
@@ -22,6 +26,7 @@ from cryptography.hazmat.primitives.poly1305 import Poly1305
 RAW = (serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 CHACHA = "chacha20-poly1305@openssh.com"
 GCM = "aes256-gcm@openssh.com"
+HYBRID = "mlkem768x25519-sha256"
 
 
 class GcmKey:
@@ -201,13 +206,26 @@ class Client:
         self.server_kexinit = theirs
         secret = X25519PrivateKey.generate()
         share = secret.public_key().public_bytes(*RAW)
+        hybrid = self.kex.split(",")[0] == HYBRID
+        if hybrid:
+            # draft-ietf-sshm-mlkem-hybrid-kex: an encapsulation key in front of the X25519 key; the server answers
+            # a ciphertext in front of its own; the secret is SHA-256 of ML-KEM's and then X25519's, as a string.
+            kem = mlkem.MLKEM768PrivateKey.generate()
+            share = kem.public_key().public_bytes_raw() + share
         self.send(bytes([30]) + string(share))
         reply = Reader(self.expect(31))
         reply.byte()
         host_blob, server_share, signature = reply.string(), reply.string(), reply.string()
-        k = secret.exchange(X25519PublicKey.from_public_bytes(server_share))
+        if hybrid:
+            assert len(server_share) == 1088 + 32
+            k = hashlib.sha256(kem.decapsulate(server_share[:1088])
+                               + secret.exchange(X25519PublicKey.from_public_bytes(server_share[1088:]))).digest()
+            k_encoded = string(k)
+        else:
+            k = secret.exchange(X25519PublicKey.from_public_bytes(server_share))
+            k_encoded = mpint(k)
         h = hashlib.sha256(string(self.banner) + string(self.server_banner) + string(mine) + string(theirs)
-                           + string(host_blob) + string(share) + string(server_share) + mpint(k)).digest()
+                           + string(host_blob) + string(share) + string(server_share) + k_encoded).digest()
         blob = Reader(host_blob)
         assert blob.string() == b"ssh-ed25519"
         self.host_key = blob.string()
@@ -218,8 +236,8 @@ class Client:
             self.session_id = h
 
         def made(letter):
-            k1 = hashlib.sha256(mpint(k) + h + letter + self.session_id).digest()
-            return k1 + hashlib.sha256(mpint(k) + h + k1).digest()
+            k1 = hashlib.sha256(k_encoded + h + letter + self.session_id).digest()
+            return k1 + hashlib.sha256(k_encoded + h + k1).digest()
 
         def key(iv_letter, key_letter):
             if self.cipher == GCM:
