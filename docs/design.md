@@ -329,7 +329,7 @@ survivor of the first run is what that is worth.
 
 ## 10. What this does not do
 
-- **No client.** Only the server side is written.
+- **No client.** Only the server side is written. [`client.md`](client.md) is the design of one, not built.
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.

@@ -1,0 +1,273 @@
+# An SSH client with no system under it
+
+> **Status: designed, not built; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05).
+> Nothing in `src/` changes with this document. Asked by the owner on 2026-12-05,
+> after the hybrid key exchange was seen on the real Pi 4 and the question was whether cancho-ssh has a client: it
+> has not ([`design.md`](design.md) section 10, "No client"). Claims are marked **[measured]** (run, with the command),
+> **[read]** (from a source named beside it), **[choice]** (a decision of this design, which a person may overturn) or
+> **[to see]** (believed, and to be checked by the first run that can).
+
+---
+
+## 1. What is asked, and what a client is for
+
+A client of the same shape as the server: given bytes, giving bytes back, holding no socket, clock, file or heap,
+building for `--target aarch64-none-elf` as well as for Linux and macOS. Three uses, in the order they matter:
+
+1. **cancho-os reaching another machine.** Today the kernel only answers SSH. A program of the kernel that dials out
+   (cancho-os `docs/network-out.md`: `ksys.dial`, `net:` grants) could log in to another machine and run a command
+   there, with the session's keys agreed by the hybrid, as `fetch` does for TLS. What that program is, where its key
+   lives and which hosts it knows are cancho-os's decisions (section 9); this package gives it the protocol.
+2. **A client in cancho on Linux and macOS**, `examples/ssh`, for the same reason `examples/sshd` exists: so the
+   package is run against real servers in the gate, every change.
+3. **A second peer for the server, never its judge.** The client logging in to this package's own server says the
+   two agree with each other, which is what a shared bug also does. The server keeps OpenSSH, asyncssh, Dropbear and
+   paramiko as its judges; the client gets its own (section 8).
+
+**Not asked:** a replacement for OpenSSH's `ssh` for people. No terminal of its own (section 9), no agent, no
+forwarding, no files.
+
+## 2. The shape: the server's, turned round
+
+```
+import ssh_client as ssh;
+
+ssh.start(ints, bytes, user_seed, user_public, user, entropy, ssh.pq_offer());   // once a connection
+ssh.command(ints, bytes, "uname -a");          // or ssh.shell(ints, bytes); before or after the login
+// then, in a loop, exactly the server's loop (design.md section 2 and its two rules):
+ssh.sent(ints, bytes, send(ssh.pending(ints, bytes)));
+ssh.feed(ints, bytes, received);
+// ssh.wants(ints):
+//   want_input     read the network, feed
+//   want_host_key  is this the server I meant to reach?   ssh.host_key(ints, bytes); ssh.host_decide(ints, bytes, accept)
+//   want_data      the server wrote                       ssh.received(ints, bytes), ssh.stream(ints); ssh.consume(ints, bytes, n)
+//   want_nothing   over: ssh.failure(ints), ssh.exit_status(ints)
+// and ssh.write(ints, bytes, input) / ssh.send_eof(ints, bytes) speak for the session.
+```
+
+- **The same state** **[choice]**: two slices the host sizes, `ints_len()` and `bytes_len(packet)`, the same fixed part
+  and the same two buffers. A kernel that keeps a connection in a region asks for packets of 8,192 or so, as for the
+  server. The server's channel data is held to what the client says in its `CHANNEL_OPEN` (its largest packet,
+  the buffer less the packet's overhead), so a small buffer refuses nothing an honest server sends there; a server
+  message longer than the buffer (a banner, a `KEXINIT`) is `ssh-packet-too-large`, as on the server.
+- **Questions, not callbacks**, for the reason the server has them: cancho-os writes no function type.
+- **Randomness is the host's, once**: 32 bytes at `start`, drawn from by the server's generator (fast key erasure),
+  for the cookie, the X25519 secret, ML-KEM's 64-byte seed. A constant is no security at all, as on the server.
+- **What the user's key is, is the host's**: a 32-byte Ed25519 seed and its public key, given to `start`. The package
+  signs with it once and keeps it until `forget`. Where a kernel keeps it is section 9.
+
+| `wants` | the host | then |
+|---|---|---|
+| `want_input` | reads the network, calls `feed` | |
+| `want_host_key` | compares `host_key(ints, bytes)`, 32 bytes, with what it knows of that machine | `host_decide(ints, bytes, accept)` |
+| `want_data` | reads `received`, of `stream(ints)` 1 (output) or 2 (errors) | `consume(ints, bytes, n)` |
+| `want_nothing` | over: flush `pending`, close | `forget(ints, bytes)` |
+
+Level state, read when the host likes: `authenticated`, `session_open`, `exit_status` (-1 until the server sent one,
+then 0..255; 256 when the command ended by a signal, whose name is not kept), `peer_eof`, `banner` (section 5), `group`
+(which exchange was agreed: the hybrid, or `curve25519-sha256`, so a host can record it; the TLS client has the same,
+`tls.group`).
+
+## 3. What is shared, and what is the client's
+
+The server's eight files are written for one role: `kex.on_kexinit` reads the client's lists as "what this server
+reads", `on_ecdh_init` makes the server's half. Read against the client's needs **[read]** (`src/`, at `6357f22`):
+
+| file | for the client |
+|---|---|
+| `wire.cho` | as it is: the types, the messages, the refusals (new codes added, section 7) |
+| `cipher.cho` | as it is: both ciphers, the generator |
+| `sha256.cho` | as it is |
+| `slot.cho` | as it is, packets in and out, sequence numbers, the queues; four new places in `ints` and 128 bytes more of the fixed part (below) |
+| `kex.cho` | `hash_string`, `hash_secret`, `derive`, `next_key` and `install` made public and used as they are; the rest is the server's |
+| `auth.cho`, `channel.cho`, `server.cho` | the server's alone |
+
+and four new files, the client's: `kex_client.cho` (KEXINIT read the other way round, the share, the reply, the
+host key's question), `auth_client.cho` (the service request, one signed `publickey` request, a banner), `channel_client.cho`
+(one session channel, opened by this side), `client.cho` (`start`, `feed`, the questions, what the host calls).
+
+**Why not one `kex.cho` for both roles** **[choice]**: the rules differ in every list (which side's order decides is
+the same rule read from the other side, the strict flag has another name, a guess is the server's to handle and the
+client never makes one, the read and write ciphers swap), and the server's code is checked by 34 mutants and four
+clients today. Making it role-aware would touch every line those checks hold; adding beside it touches five
+`pub`s. If the two grow alike once both exist, a later change can merge them with both suites as the guard.
+
+**The fixed part grows by 128 bytes for both roles** **[choice]**: `bytes` keeps 1,024 bytes of fixed state, of which
+1,008 are used **[read]** (`slot.cho`: the command ends at 752 + 256). The client needs 32 bytes for the server's host
+key, 32 for its X25519 secret and 64 for ML-KEM's seed between its share and the server's reply. One layout for
+both roles, 1,152 bytes, costs the server 128 bytes a connection (512 for cancho-os's four sessions) and keeps
+`bytes_len` one function. The places a role does not use are zero.
+
+## 4. The protocol, from this side
+
+| | offered | |
+|---|---|---|
+| key exchange | `mlkem768x25519-sha256` first, `curve25519-sha256` (with the setting, below) | the client's order decides (RFC 4253 section 7.1) |
+| host key | `ssh-ed25519` only | a server with no Ed25519 host key is `ssh-no-common-algorithm` |
+| cipher | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` | the client's order decides |
+| user authentication | `publickey`, `ssh-ed25519`, one key | |
+| channels | one `session`: `exec` or `shell`, `pty-req` if asked | |
+
+- **The identification.** The client sends its line and its `KEXINIT` at once. A server may send other lines before
+  its own (RFC 4253 section 4.2) **[read]**: they are passed over, up to 16 lines or 4,096 bytes, then
+  `ssh-bad-identification` **[choice]**.
+- **No guess** **[choice]**: `first_kex_packet_follows` is 0, and the share goes after the server's `KEXINIT`, which a
+  server sends at once anyway. A wrong guess costs a second share; no guess costs nothing but the rule's code.
+- **The reply** (`SSH_MSG_KEX_ECDH_REPLY`, and the hybrid's under the same number) is judged in this order: the host
+  key blob is exactly `ssh-ed25519` and 32 bytes; the server's share is exactly 32 bytes, or 1,120 for the hybrid
+  (`ssh-bad-key-share` otherwise); X25519's secret is not all zero (low order); ML-KEM decapsulates with the seed kept
+  since the share (made again from it, as cancho's TLS client does: `std.mlkem.public_key` and `decapsulate` take the
+  seed **[read]**, `std/mlkem.cho`); the exchange hash; the signature blob is exactly `ssh-ed25519` and 64 bytes, and
+  `std.ed25519.verify` holds over the hash (`ssh-bad-host-signature`). **ML-KEM answers a ciphertext nobody made with
+  a secret of its own**, by design, so a changed ciphertext is found at the signature, not before: that is the same
+  as TLS, where it is found at the Finished.
+- **Then the host is asked** (`want_host_key`), and only then is `NEWKEYS` sent. **[choice]** The signature is checked
+  before the question, so a host never sees, and never records, a key that did not sign this exchange. A no is
+  `ssh-host-key-refused`, with a DISCONNECT (reason 9, host key not verifiable).
+- **The keys**: this side writes with A and C and reads with B and D (RFC 4253 section 7.2) **[read]**, the server's
+  `next_key` with the letters the other way round. The session identifier is the first exchange's hash.
+- **Strict key exchange**: `kex-strict-c-v00@openssh.com` in the list; enforced when the server's
+  `kex-strict-s-v00@openssh.com` is in its list, with the server's rules (first packet `KEXINIT`, nothing else until
+  `NEWKEYS`, sequence numbers back to 0).
+- **Re-keying**: a server's `KEXINIT` is answered at any time after the first exchange. **The client starts one
+  itself** after 1 GiB either way or 2^31 packets **[choice]**, as OpenSSH does for these ciphers **[to see]**: this
+  package's own server never starts one and refuses to let a sequence number wrap, so a client that never re-keyed
+  would end a long session there. Data waits while an exchange runs, as on the server.
+- **What a real server sends that this does not use** **[to see]**: an OpenSSH server sends a global request
+  `hostkeys-00@openssh.com` after the login and may ask `keepalive@openssh.com` with a reply wanted; channel requests
+  `exit-status`, `exit-signal`, `eow@openssh.com`; `SSH_MSG_EXT_INFO` only to a client that offered `ext-info-c`,
+  which this one does not. A global request with a reply wanted is answered `REQUEST_FAILURE`, a channel request with
+  one `CHANNEL_FAILURE`, `IGNORE` and `DEBUG` are passed over, `EXT_INFO` too **[choice]**: refusing what a server
+  is allowed to send is a login that fails for nothing.
+
+**The setting** **[decided, section 12]**: `pq_off()`, `pq_offer()` (the default) and `pq_require()`, as cancho's TLS
+client has (`tls.set_post_quantum`). `offer` lists the hybrid first and `curve25519-sha256` after it. `require` lists
+the hybrid alone, and a server without it is `ssh-no-common-algorithm`, the refusal of any two lists with nothing in
+common; a host that wants to tell its user why knows the setting it chose. Unlike TLS there is no share to save: SSH sends the share
+after the names are agreed, so `offer` costs nothing against a server without the hybrid.
+
+## 5. Authentication
+
+- One `ssh-connection` service request, then one `publickey` request **with its signature**, at once, over the
+  session identifier and the request as RFC 4252 section 7 says **[read]**. No query first: with one key there is
+  nothing to learn from `PK_OK` that a failure does not say, and it saves a round trip **[choice]**.
+- `USERAUTH_SUCCESS` opens the connection protocol. `USERAUTH_FAILURE`, partial or not, is `ssh-auth-refused`:
+  there is no second key and no other method **[choice]**.
+- A banner (`USERAUTH_BANNER`, 53) may come before either. RFC 4252 section 5.4 says a client should show it
+  **[read]**; showing is the host's, so the package keeps its first 256 bytes for `banner(ints, bytes)` and passes
+  the rest over **[choice]**. A host that shows it must treat it as text from the server: control bytes and all.
+- The user name is at most 64 bytes, as the server keeps.
+
+## 6. The session
+
+- **Opening.** Once logged in, the client opens one `session` channel with a window of the server's size and a
+  largest packet of the buffer's room, then sends `pty-req` if the host asked for a terminal (its name, columns and
+  rows), then `exec` with the command or `shell`, each wanting a reply. A refused open or request is
+  `ssh-channel-refused` **[choice]**. The command is kept until the channel is open, at most 256 bytes, the server's
+  `command_cap()`; a longer one is refused at `command`, with `ssh-command-too-long`, before anything is sent.
+- **Data both ways under the two windows**, the server's code read from the other side: `received`, `stream`,
+  `consume`, the window raised as the host consumes; `write` answers how many bytes it took. Data beyond the window
+  the client gave is `ssh-channel-violation`, as on the server.
+- **The end.** `send_eof` once the host has no more input. `exit-status` is kept; `exit-signal` is kept as 256. The
+  server's `CHANNEL_CLOSE` is answered, then a DISCONNECT (by application), and the connection ends cleanly:
+  `ended_cleanly(failure(ints))`, as on the server.
+
+## 7. Refusals
+
+Every failure is a negative code with a stable tag, as on the server, and no input reaches a trap. New tags:
+`ssh-bad-host-signature`, `ssh-host-key-refused`, `ssh-auth-refused`, `ssh-channel-refused`,
+`ssh-command-too-long`. The rest are the server's (`ssh-bad-key-share`, `ssh-no-common-algorithm`, `ssh-strict-kex`,
+`ssh-bad-mac`, `ssh-packet-too-large`, `ssh-channel-violation`, ...). `wire.refusal_tag` grows; no existing tag
+changes.
+
+## 8. How it will be shown right
+
+The server's discipline, turned round: the judges are other implementations, and the client's own server is not one.
+
+| stage | |
+|---|---|
+| `tests` | a `client_test.cho`: the exchange hash and the keys against a recorded exchange of OpenSSH's; 4,000 connections of generated bytes after a good identification, none trapping |
+| `interop` | `examples/ssh` against OpenSSH's `sshd` (a key, a user and a port of the test's own; no root), Dropbear's server, asyncssh's server and paramiko's server: a command and its output, exit statuses, standard error kept apart, a stranger's host key refused, a key the server does not know refused, 6,000 lines across re-keys started by the client and by the server, each cipher, and the hybrid where the server has it (OpenSSH 10 in the `openssh-hybrid` job, asyncssh everywhere) |
+| `hostile` | a lying server, `scripts/minisshd.py`, written from the RFCs with Python's `cryptography` and not from this code, as `minissh.py` is for the server; below |
+| `run` | the bare object, linked with a board stub as `tests/probes/board.c` is, under `qemu-aarch64`, logging in to OpenSSH's `sshd` and to asyncssh's over the hybrid |
+| mutants | `scripts/mutants.py` with the client's checks: each taken out, and the stage that must then fail named |
+
+**The lying server's cases**, each a refusal with its tag and nothing trapping: a host key signature that does not
+verify, one over another exchange's hash, one by another key, one with a byte changed; the host's no; a host key of
+another algorithm and a host key blob one byte long; each share one byte short and long, each exchange's share
+where the other was agreed, an X25519 half of low order, a ciphertext with one bit changed (found at the signature);
+an algorithm the client did not offer, chosen; the server's list without `ssh-ed25519`; strict key exchange broken
+each way; a packet with a bit changed and one replayed; sequence numbers not reset; a `KEXINIT` in the middle of the
+login and one in the middle of data (answered); a banner longer than kept; `USERAUTH_SUCCESS` before a request,
+and `CHANNEL_DATA` before the channel is open; data past the window; `exit-status` twice; a global request with a
+reply wanted (answered); 17 lines before the identification.
+
+**What is on this machine** **[measured]**: OpenSSH's client 9.6p1 and `ssh-keygen`, Dropbear 2022.83's server and
+`dropbearkey`, asyncssh 2.24.2 and paramiko 5.1.0 (`which`, `ssh -V`, Python's imports). **OpenSSH's `sshd` is not**:
+`which sshd` finds nothing, so its rows are CI's (the runner installs `openssh-server`) until a machine has it.
+
+## 9. What is cancho-os's, not this package's
+
+Written here so that the kernel's design starts from the questions; only the first is decided here (section 12):
+
+- **Where the user's key lives.** cancho-os's rule for a secret a program uses (its `CLAUDE.md`, TLS: "A secret
+  reaches a program as its INPUT, never as a word of the line nor as a file") points at the key as input. A file
+  like `HOSTKEY.BIN` that the shell never shows is the other way. *Decided: input (section 12, point 5).*
+- **Which hosts the board knows**: a file of name and key, written at the console only, as `BOOT.TXT` is, is one
+  answer; a key typed on the line is another. Either way `host_decide` is the kernel's, and an unknown host is no.
+- **Who may run it**: a connection out is `may_connect` and `net:` grants already (`network-out.md`); a login to
+  another machine is more than a connection, and may want a grant of its own.
+- **The record**: a line per login, with the host, the key's fingerprint and `group`.
+- **No terminal**: the kernel's shell has its own line editing; a remote shell's echo would be the remote's. The first
+  slice is `exec`: a command, its output, its status.
+
+## 10. Cost, before it is measured
+
+A client login is the server's work less the encapsulation and plus a key generation and a decapsulation: an X25519
+key and secret, ML-KEM's key from its seed at the share and one decapsulation at the reply (which makes the key from
+the seed again itself), one Ed25519 verification and one signature. cancho's `docs/mlkem-results.md` section 5 gives
+`public_key` and `decapsulate` as 73 and 148 µs on its machine with the LLVM backend, 259 and 576 with the native one
+**[read]**, and the server's login is 0.8 ms ([`design.md`](design.md)
+section 9) **[measured there]**. So about 1 ms a login on that machine is the expectation **[to see]**; the first
+`interop` run measures it, and the Pi's time is measured on the Pi or not stated.
+
+## 11. Slices
+
+| | what | where | shown by |
+|---|---|---|---|
+| 1 | The layout's 128 bytes and four places; `kex`'s five functions made public; the new refusal codes. The server unchanged in behaviour | `src/slot.cho`, `kex.cho`, `wire.cho` | the whole gate as it is, mutants included: the server's 34 still caught |
+| 2 | The exchange: identification, `KEXINIT`, the share and the reply, the host key's question, `NEWKEYS`, both ciphers, strict key exchange | `src/kex_client.cho`, `src/client.cho` | `tests` with a recorded OpenSSH exchange; the lying server's exchange cases |
+| 3 | The login and one `exec` session with exit status and standard error | `src/auth_client.cho`, `src/channel_client.cho`, `examples/ssh` | `interop` against the four servers; the lying server's other cases |
+| 4 | Re-keying both ways; `shell` and `pty-req`; the setting | | 6,000 lines across re-keys each way; `require` against a server without the hybrid |
+| 5 | The bare build and its run under qemu; the mutants | `tests/probes/`, `scripts/` | stages `bare` and `run`; every client mutant caught |
+| 6 | cancho-os's program, from its own design (section 9) | cancho-os | its own suite, in QEMU, then the board |
+
+About 1,200 lines of cancho for slices 1 to 4, by the server's measure (its `kex.cho`, `auth.cho`, `channel.cho` and
+`server.cho` are 1,543 lines **[measured]**, `wc -l src/*.cho` at `6357f22`), and less, since the client has fewer
+rules to enforce than to obey. No file near 2,000.
+
+## 12. Decisions, taken
+
+The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as it was proposed:
+
+1. **The setting** is `pq_off()`, `pq_offer()` and `pq_require()`, with `offer` the default: the same three words as
+   cancho's TLS client (section 4).
+2. **One layout for both roles**: the fixed part is 1,152 bytes for the server too, 128 bytes more a connection
+   (section 3). Slice 1 shows the server unchanged in behaviour with it.
+3. **The client re-keys on its own**, after 1 GiB either way or 2^31 packets, and answers a server's `KEXINIT` at any
+   time (section 4).
+4. **`examples/ssh` reads OpenSSH's `known_hosts`**, plain lines with `ssh-ed25519` keys only. A hashed name
+   (`|1|...`, HMAC-SHA1) is refused with a message saying so, and a host that is not in the file is refused, never
+   added on first sight: the example has no `--accept-new`.
+5. **cancho-os's program is built, as slice 6, after slices 1 to 5**, from a design of its own in cancho-os that
+   starts from section 9. Its user key reaches it as the program's **input**, the rule cancho-os already has for a
+   secret a program uses (as `fetch --header-in` and `agent --key-in` take theirs), never as a word of the line or a
+   file. Which hosts it knows, its grant and its record line are that design's.
+
+## 13. What this does not design
+
+Passwords and keyboard-interactive; more than one key or a key agent; RSA and ECDSA (host or user); OpenSSH's
+certificates; forwarding of ports, agents or X11; subsystems (SFTP), `scp`; compression; a second channel;
+`ext-info` and `server-sig-algs` (only needed for RSA); a terminal in raw mode on Linux or macOS (cancho's standard
+library has no call to set one **[measured]**: no `termios` or raw-mode function in `std/`); the login's signatures
+made post-quantum (Ed25519 still, as on the server, [`design.md`](design.md) section 10).
