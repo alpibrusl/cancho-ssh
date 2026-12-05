@@ -171,17 +171,44 @@ pub fn i_next_write_cipher() -> [] int {
     return 125;
 }
 
-// The prepared AES-GCM key each way, `cipher.gcm_context_len()` words each.
-pub fn i_read_gcm() -> [] int {
+// The four places of the client (`docs/client.md` section 3), zero on the server: which role this side plays
+// (`role_server` or `role_client`), the post-quantum setting it was started with, the exit status the server sent (-1
+// until one came), and how many bytes have gone either way since the last key exchange.
+pub fn i_role() -> [] int {
+    return 126;
+}
+
+pub fn i_pq() -> [] int {
+    return 127;
+}
+
+pub fn i_exit_status() -> [] int {
     return 128;
 }
 
+pub fn i_since_kex() -> [] int {
+    return 129;
+}
+
+// The prepared AES-GCM key each way, `cipher.gcm_context_len()` words each.
+pub fn i_read_gcm() -> [] int {
+    return 130;
+}
+
 pub fn i_write_gcm() -> [] int {
-    return 128 + cipher.gcm_context_len();
+    return 130 + cipher.gcm_context_len();
 }
 
 pub fn ints_len() -> [] int {
-    return 128 + 2 * cipher.gcm_context_len();
+    return 130 + 2 * cipher.gcm_context_len();
+}
+
+pub fn role_server() -> [] int {
+    return 0;
+}
+
+pub fn role_client() -> [] int {
+    return 1;
 }
 
 pub fn cipher_chacha() -> [] int {
@@ -381,8 +408,22 @@ pub fn b_command() -> [] int {
     return 752;
 }
 
-pub fn fixed_len() -> [] int {
+// The client's 128 bytes (`docs/client.md` section 3), zero on the server: the server's host key, the X25519 secret
+// and ML-KEM's seed kept between the client's share and the server's reply.
+pub fn b_peer_host_key() -> [] int {
     return 1024;
+}
+
+pub fn b_x25519_secret() -> [] int {
+    return 1056;
+}
+
+pub fn b_mlkem_seed() -> [] int {
+    return 1088;
+}
+
+pub fn fixed_len() -> [] int {
+    return 1152;
 }
 
 // The smallest and largest packet a host may size the buffers for. The smallest holds a client's KEXINIT, which is
