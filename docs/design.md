@@ -266,7 +266,7 @@ after a good identification line, half of them shaped as a packet: 3,000 or more
 traps. *(This is not a fuzzer with coverage; it is 4,000 inputs.)*
 
 **The bare target.** `cancho build tests/probes/bare.cho examples/sshd/shell.cho src/*.cho --std --target
-aarch64-none-elf --emit obj`: an ELF object of 148,951 bytes of text (135,180 without the hybrid, with the same
+aarch64-none-elf --emit obj`: an ELF object of 148,959 bytes of text (135,188 without the hybrid, with the same
 compiler: `std.mlkem` and `std.keccak` are 13,771; with cancho at `e9cbde8` it was 163,796) whose undefined symbols are
 `__cancho_heap_start`, `__cancho_heap_end` and the probe's four `board_` functions (`llvm-nm -u`). Linked with
 `tests/probes/board.c` by `aarch64-linux-gnu-gcc -static` and run under `qemu-aarch64` 8.2, OpenSSH logs in to it:
@@ -344,3 +344,38 @@ are the checks their author thought of; the survivor is what that is worth.
   padding is encrypted and its content is not observable.
 - **`examples/sshd` serves one connection at a time**, on the loopback address, and runs a shell of five commands.
   It is a test host. A server for people needs processes and terminals, which is another program.
+
+## 11. SHA-256's rotation, one instruction
+
+cancho's native backend writes a 32-bit rotation as one `ror` only when it can prove the word is below 2^32
+(cancho `docs/native-backend.md` sections 33 and 34): a word read out of a slice is not, so `rotr32` here is two
+shifts, an `or` and a mask. cancho's own library cuts the word to 32 bits first (`let w = mask32(x)`), which proves
+the rotation, and the backend then reads past the cut, so it costs no instruction (cancho #966). `rotr32` here does
+the same **[choice]**. Every word it is given is already in `[0, 0xffffffff]` (the running words and the schedule
+are masked when written, and a block's words are four bytes; the state's layout is at the top of `src/sha256.cho`), so the cut changes no answer; it is an `and` with a constant and adds
+no branch. The LLVM backend is not asked to gain anything.
+
+What will say it is right: the `sha256` tests (FIPS 180-4 and the streaming cases) and the whole gate, unchanged;
+the count of `ror` of a 32-bit register in the bare object built with `--backend native`, 0 before; and the
+instructions a hash of 16 KiB executes natively on x86-64 (valgrind), before and after, with a compiler that has
+#966. The pin in `cancho.toml` does not move: the change is text any compiler takes, and gains only with one that
+has #966.
+
+**Measured** (Linux x86-64, cancho at `8ba8295`, which has #966; the same compiler before and after, only `rotr32` changed;
+scripts in the commit message). Instructions a digest of 16 KiB executes, under valgrind (callgrind's total for 11
+digests less that for 1, over 10), the program's output the same:
+
+| backend | before | after | |
+|---|---|---|---|
+| native | 5,905,172 | 4,276,817 | −27.6 % |
+| LLVM | 1,934,833 | 1,540,080 | −20.4 % |
+
+In the x86-64 programs, rotations of a 32-bit register go from 0 to 10 natively and from 0 to 9 by clang (`objdump -d`). The bare probe (`tests/probes/bare.cho`, the example's shell and the
+package, `--target aarch64-none-elf --backend native --emit obj`): `ror` of a 32-bit register 22 → **32**, the ten of
+SHA-256's round and schedule added to ChaCha20's 22, and 35,971 → 35,942 instructions. Not run on a board, and the time
+on one is not measured.
+
+The `sha256` tests pass with both backends. A cut of 31 bits or of 16 in place of 32 fails all five, natively.
+**Dropping the cut is caught by no test**: it changes no answer, only the code, and the gate builds with the pinned
+compiler, which has no `rotate` pass to count. It would show as the count above going back to 22.
+

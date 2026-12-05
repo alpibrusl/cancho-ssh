@@ -93,8 +93,11 @@ fn mask32(x: int) -> [] int {
     return x & 0xffffffff;
 }
 
+// Every word this rotates is in `[0, 0xffffffff]`; it is cut to 32 bits first all the same, which changes nothing and
+// says it in the text, so cancho's native backend can prove the rotation and write one `ror` (`docs/design.md` section 11).
 fn rotr32(x: int, n: int) -> [] int {
-    return mask32(x >> n | x << 32 - n);
+    let w = mask32(x);
+    return mask32(w >> n | w << 32 - n);
 }
 
 // The block in `state[8..24]`, folded into the running words; then cleared, which is also what keeps the bytes past
