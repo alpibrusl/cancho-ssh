@@ -225,7 +225,7 @@ On Linux x86-64 (Xeon 2.1 GHz, 4 cores, clang 18.1.3), cancho at the revision `c
 that adds the hybrid key exchange. *(The numbers of this section were first measured with cancho at `e9cbde8`;
 where one moved with the compiler and not with this package, it says so.)*
 
-**It interoperates.** `scripts/interop.py`, 23 checks here and 27 where OpenSSH has the hybrid, all pass:
+**It interoperates.** `scripts/interop.py`, 23 checks here and 26 where OpenSSH has the hybrid, all pass:
 
 - OpenSSH 9.6p1: a command and its output; exit statuses 7 and 127; a shell without a terminal, ended by end of
   input; a shell with a terminal (echo, prompt, `exit 3`); the user name; a key that is not authorized is refused
@@ -239,12 +239,14 @@ where one moved with the compiler and not with this package, it says so.)*
   intact across a second exchange inside the session; its own log names the hybrid for both. The same with only
   `curve25519-sha256`, and OpenSSH with only `curve25519-sha256`: a client without the hybrid loses nothing.
 - **The hybrid, with OpenSSH.** OpenSSH 9.6p1, which is what this machine and `ubuntu-24.04` have, does not have
-  it, and its four checks are skipped here. They run in the workflow's `openssh-hybrid` job (section 8), with
+  it, and its three checks are skipped here. They run in the workflow's `openssh-hybrid` job (section 8), with
   OpenSSH 10.2p1 (and passed with 10.0p2 in that job's first run): told to use only the hybrid, it runs a command
-  and its log names the exchange; left to choose, it gets the hybrid and warns of nothing; held to
-  `curve25519-sha256`, the same client does warn that the exchange is not post-quantum, which is what makes the
-  check before it worth something (10.0 warns of neither); and 6,000 lines arrive intact across 13 re-keys by the
-  hybrid. **These were seen in CI and not on the machine this was written on.**
+  and its log names the exchange; left to choose, its log names the hybrid again and it warns of nothing; and
+  6,000 lines arrive intact across 13 re-keys by the hybrid. **These were seen in CI and not on the machine this
+  was written on.** *(Corrected: a fourth check held the same client to `curve25519-sha256` and expected its warning
+  about an exchange that is not post-quantum, as the control of "warns of nothing". OpenSSH prints that warning only
+  when `KexAlgorithms` was not set (`sshconnect.c`, `ssh_login` **[read]**, 10.2p1), so the client so held warned of
+  nothing, and the check was taken out. The control would need a server without the hybrid; it is not made.)*
 - OpenSSH with `Ciphers=aes256-gcm@openssh.com`: a command, and the same 6,000 lines across 13 re-keys. With both
   ciphers listed and AES-GCM first, AES-GCM is what the client's log says was agreed.
 - paramiko 5.1.0 logs in and runs a command, and its transport says the cipher is `aes256-gcm@openssh.com`.
