@@ -68,10 +68,10 @@ fn test_mpint_shape() -> [] int {
 
 fn test_every_refusal_has_a_tag() -> [] int {
     var code = -1;
-    while code >= -18 {
+    while code >= -23 {
         test.assert(!wire.equal(wire.refusal_tag(code), "unknown"));
         code = code - 1;
     }
-    test.assert(wire.equal(wire.refusal_tag(-19), "unknown"));
+    test.assert(wire.equal(wire.refusal_tag(-24), "unknown"));
     return 0;
 }

@@ -105,6 +105,31 @@ pub fn output_full() -> [] int {
     return -18;
 }
 
+// The client's (`docs/client.md` section 7). The server's host key did not sign this exchange.
+pub fn bad_host_signature() -> [] int {
+    return -19;
+}
+
+// The host said no to the server's host key.
+pub fn host_key_refused() -> [] int {
+    return -20;
+}
+
+// The server did not take the one key this client has.
+pub fn auth_refused() -> [] int {
+    return -21;
+}
+
+// The server refused the session channel, or a request on it.
+pub fn channel_refused() -> [] int {
+    return -22;
+}
+
+// A command longer than `ssh_slot.command_cap()`, refused before anything is sent.
+pub fn command_too_long() -> [] int {
+    return -23;
+}
+
 // The stable name of a refusal code.
 pub fn refusal_tag(code: int) -> [] &static [byte] {
     if code == 0 {
@@ -163,6 +188,21 @@ pub fn refusal_tag(code: int) -> [] &static [byte] {
     }
     if code == -18 {
         return "ssh-output-full";
+    }
+    if code == -19 {
+        return "ssh-bad-host-signature";
+    }
+    if code == -20 {
+        return "ssh-host-key-refused";
+    }
+    if code == -21 {
+        return "ssh-auth-refused";
+    }
+    if code == -22 {
+        return "ssh-channel-refused";
+    }
+    if code == -23 {
+        return "ssh-command-too-long";
     }
     return "unknown";
 }
