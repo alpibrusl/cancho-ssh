@@ -225,7 +225,7 @@ On Linux x86-64 (Xeon 2.1 GHz, 4 cores, clang 18.1.3), cancho at the revision `c
 that adds the hybrid key exchange. *(The numbers of this section were first measured with cancho at `e9cbde8`;
 where one moved with the compiler and not with this package, it says so.)*
 
-**It interoperates.** `scripts/interop.py`, 23 checks here and 25 where OpenSSH has the hybrid, all pass:
+**It interoperates.** `scripts/interop.py`, 23 checks here and 27 where OpenSSH has the hybrid, all pass:
 
 - OpenSSH 9.6p1: a command and its output; exit statuses 7 and 127; a shell without a terminal, ended by end of
   input; a shell with a terminal (echo, prompt, `exit 3`); the user name; a key that is not authorized is refused
@@ -239,9 +239,12 @@ where one moved with the compiler and not with this package, it says so.)*
   intact across a second exchange inside the session; its own log names the hybrid for both. The same with only
   `curve25519-sha256`, and OpenSSH with only `curve25519-sha256`: a client without the hybrid loses nothing.
 - **The hybrid, with OpenSSH.** OpenSSH 9.6p1, which is what this machine and `ubuntu-24.04` have, does not have
-  it, and the two checks are skipped here. They run in the workflow's `openssh-hybrid` job (section 8): OpenSSH
-  told to use only the hybrid runs a command and its log names it, and OpenSSH left to choose gets it and prints no
-  warning about a key exchange that is not post-quantum. **They were not run on the machine this was written on.**
+  it, and its four checks are skipped here. They run in the workflow's `openssh-hybrid` job (section 8), with
+  OpenSSH 10.2p1 (and passed with 10.0p2 in that job's first run): told to use only the hybrid, it runs a command
+  and its log names the exchange; left to choose, it gets the hybrid and warns of nothing; held to
+  `curve25519-sha256`, the same client does warn that the exchange is not post-quantum, which is what makes the
+  check before it worth something (10.0 warns of neither); and 6,000 lines arrive intact across 13 re-keys by the
+  hybrid. **These were seen in CI and not on the machine this was written on.**
 - OpenSSH with `Ciphers=aes256-gcm@openssh.com`: a command, and the same 6,000 lines across 13 re-keys. With both
   ciphers listed and AES-GCM first, AES-GCM is what the client's log says was agreed.
 - paramiko 5.1.0 logs in and runs a command, and its transport says the cipher is `aes256-gcm@openssh.com`.
@@ -306,22 +309,21 @@ the compiler and its library moved, this package's login did not.)* 10.6 MB
 in and 10.1 MB out through a shell without a terminal cost 190 ms: about **100 MB/s** of ChaCha20-Poly1305, in place.
 Not measured on a Raspberry Pi.
 
-**The tests fail when the code is wrong, once one was added.** `scripts/mutants.py`, 25 mutants, each the package
-with one check taken out, and for each the stage that must then fail. **24 were caught and one survived**: with
-the server's own order of ciphers deciding instead of the client's, every check passed, because no client in
-`interop` offered both ciphers with AES-GCM first. A check was added that does (`a client that lists AES-GCM first
-gets it`), and that mutant is caught now. By `hostile`, 11: the tag is not compared; a packet with a bad tag is
-decrypted anyway; any signature logs in; failed logins are not counted; a key query logs in; a re-key replaces the
-session identifier; channel data is taken during a re-key; a second session is opened over the first; the
-connection protocol is open before a login; AES-GCM's tag is not looked at; its nonce does not move after a packet
-is opened. By `interop`, 7: the signature is not over the session identifier; the host's refusal is not obeyed;
-the sequence number is not reset at NEWKEYS; the window is never raised; the exchange hash leaves out this server's
-KEXINIT; AES-GCM's nonce does not move after a packet is sealed; the cipher is the server's first. By `tests`, 7:
-strict key exchange does not look at the first packet; it lets IGNORE through; a zero shared secret is accepted;
-the padding of a packet is not checked; a packet may be longer than the buffer; AES-GCM's length is not
-authenticated; SHA-256 rotates by one bit too few. *(Corrected twice: this paragraph was first a description
-committed before the run finished, then "all 20 were caught", which was true of the 20 there were.)* The mutants
-are the checks their author thought of; the survivor is what that is worth.
+**The tests fail when the code is wrong, once one was added.** `scripts/mutants.py`, each mutant the package with
+one check taken out, and for each the stage that must then fail. At first, of 25, **24 were caught and one
+survived**: with the server's own order of ciphers deciding instead of the client's, every check passed, because no
+client in `interop` offered both ciphers with AES-GCM first. A check was added that does (`a client that lists
+AES-GCM first gets it`), and that mutant is caught now. *(Corrected twice: this paragraph was first a description
+committed before the run finished, then "all 20 were caught", which was true of the 20 there were.)*
+
+With the hybrid there are **34, and all 34 are caught**, run on the tree of this change: 16 by `hostile`, 7 by
+`interop`, 11 by `tests`. Nine are the hybrid's: the exchange is the server's first name and not the client's; a
+guess of a name that is not the server's first is taken as right; the secret goes into the hashes as a number; the
+secret is X25519's alone; it is ML-KEM's alone; the two are hashed in the other order; a key ML-KEM refuses is
+taken; the exchange hash leaves out the ciphertext; the share may be a byte long. Two of the 25 had gone stale
+with this change (their text was no longer in the source) and were written again; the script says `STALE` and
+fails when that happens, which is how it was seen. The mutants are the checks their author thought of; the
+survivor of the first run is what that is worth.
 
 ## 10. What this does not do
 

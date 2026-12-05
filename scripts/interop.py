@@ -63,6 +63,13 @@ def main():
             r2 = ssh(server, "echo", "plain", verbose="-T")
             check("OpenSSH's own choice is the hybrid, and it warns of nothing", r.returncode == 0 and r.stdout == b"quiet\n"
                   and r2.returncode == 0 and b"post-quantum" not in r2.stderr and b"WARNING" not in r2.stderr, repr((r.returncode, r2.returncode, r2.stderr[-400:])))
+            # The control of "warns of nothing": the same client, held to the other exchange, does warn (10.1 or later).
+            # An older client warns of neither, and then the check above showed nothing: say so.
+            r3 = ssh(server, "echo", "plain", options=["KexAlgorithms=curve25519-sha256"], verbose="-T")
+            if b"post-quantum" in r3.stderr:
+                check("the same client, held to curve25519-sha256, warns that it is not post-quantum", r3.returncode == 0 and r3.stdout == b"plain\n", repr((r3.returncode, r3.stderr[-400:])))
+            else:
+                print("skip this OpenSSH warns of no key exchange (10.1 or later does): that it warns of nothing here shows nothing")
         elif os.environ.get("INTEROP_NEED_HYBRID") == "1":
             check("OpenSSH's client here has %s" % HYBRID, False, " ".join(kexes))
         else:
