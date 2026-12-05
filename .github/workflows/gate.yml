@@ -32,12 +32,13 @@ jobs:
       - name: the gate
         run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho
 
-  # OpenSSH has `mlkem768x25519-sha256` since 9.9, and ubuntu-24.04 has 9.6: the job above checks the hybrid with
+  # OpenSSH has `mlkem768x25519-sha256` since 9.9 and warns of an exchange without one since 10.1; ubuntu-24.04 has
+  # 9.6: the job above checks the hybrid with
   # asyncssh and skips OpenSSH's. This one runs the same stage where OpenSSH is newer, and there a client without
   # the hybrid is a failure, not a skip.
   openssh-hybrid:
     runs-on: ubuntu-24.04
-    container: ubuntu:25.10
+    container: ubuntu:26.04
     timeout-minutes: 45
     env:
       INTEROP_NEED_HYBRID: "1"
@@ -57,7 +58,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/cancho-out/cancho
-          key: cancho-ubuntu-25.10-${{ steps.pin.outputs.rev }}
+          key: cancho-ubuntu-26.04-${{ steps.pin.outputs.rev }}
       - name: cancho, built from its seed by itself
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
