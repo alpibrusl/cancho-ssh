@@ -31,3 +31,39 @@ jobs:
           sh /tmp/cancho/scripts/build-standalone.sh --seed --out /tmp/cancho-out --rev "${{ steps.pin.outputs.rev }}"
       - name: the gate
         run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho
+
+  # OpenSSH has `mlkem768x25519-sha256` since 9.9 and warns of an exchange without one since 10.1; ubuntu-24.04 has
+  # 9.6: the job above checks the hybrid with
+  # asyncssh and skips OpenSSH's. This one runs the same stage where OpenSSH is newer, and there a client without
+  # the hybrid is a failure, not a skip.
+  openssh-hybrid:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 45
+    env:
+      INTEROP_NEED_HYBRID: "1"
+    steps:
+      - name: tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client dropbear-bin python3 python3-pip
+          python3 -m pip install --break-system-packages cryptography asyncssh paramiko
+          ssh -V
+      - uses: actions/checkout@v4
+      - name: which compiler
+        id: pin
+        run: echo "rev=$(sed -n 's/^cancho = "\(.*\)"/\1/p' cancho.toml)" >> "$GITHUB_OUTPUT"
+      - name: the compiler, kept from the last run
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/cancho-out/cancho
+          key: cancho-ubuntu-26.04-${{ steps.pin.outputs.rev }}
+      - name: cancho, built from its seed by itself
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/alpibrusl/cancho /tmp/cancho
+          git -C /tmp/cancho checkout "${{ steps.pin.outputs.rev }}"
+          sh /tmp/cancho/scripts/build-standalone.sh --seed --out /tmp/cancho-out --rev "${{ steps.pin.outputs.rev }}"
+      - name: the clients, against examples/sshd
+        run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho --only interop

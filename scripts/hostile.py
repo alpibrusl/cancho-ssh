@@ -15,7 +15,7 @@ import sys
 from cryptography.exceptions import InvalidTag
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from minissh import GCM, Client, Closed, Reader, load_key, new_key, string, u32  # noqa: E402
+from minissh import GCM, HYBRID, Client, Closed, Reader, load_key, mlkem, new_key, string, u32  # noqa: E402
 from sshd_fixture import Server  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,13 +37,13 @@ def main():
     with Server(ROOT) as server:
         good = load_key(server.identity)
 
-        def case(name, tag, act, logged_in=False, strict=True, cipher=None):
+        def case(name, tag, act, logged_in=False, strict=True, cipher=None, kex=None):
             """Runs `act(client)` on a fresh connection and checks that the server ended it with `tag`."""
             global count
             count += 1
             problem = ""
             try:
-                c = Client(server.port, strict=strict, **({"cipher": cipher} if cipher else {}))
+                c = Client(server.port, strict=strict, **({"cipher": cipher} if cipher else {}), **({"kex": kex} if kex else {}))
                 c.hello()
                 if logged_in:
                     c.exchange()
@@ -67,6 +67,38 @@ def main():
         case("random bytes where a packet is due", "ssh-packet-too-large", lambda c: c.raw(b"\xff" * 64))
         case("a packet that is all padding", "ssh-packet-malformed", lambda c: c.raw(u32(12) + bytes([11]) + bytes(11)))
         case("a key share of 33 bytes", "ssh-bad-key-share", lambda c: (c.send(c.kexinit()), c.send(bytes([30]) + string(bytes(33)))))
+        # The hybrid exchange: a share is an ML-KEM-768 encapsulation key (1,184 bytes) and then an X25519 key.
+        # The key of zeros is a key (every coefficient is under the modulus), and 9 is X25519's base point.
+        fair = bytes(1184) + bytes([9]) + bytes(31)
+        hybrid = lambda share: lambda c: (c.send(c.kexinit()), c.send(bytes([30]) + string(share)))  # noqa: E731
+        case("a hybrid key share one byte short", "ssh-bad-key-share", hybrid(fair[:-1]), kex=HYBRID)
+        case("a hybrid key share one byte long", "ssh-bad-key-share", hybrid(fair + b"\0"), kex=HYBRID)
+        case("the other exchange's share where the hybrid was agreed", "ssh-bad-key-share", hybrid(fair[1184:]), kex=HYBRID + ",curve25519-sha256")
+        case("the hybrid's share where the other exchange was agreed", "ssh-bad-key-share", hybrid(fair), kex="curve25519-sha256," + HYBRID)
+        # FIPS 203 section 7.2: a coefficient of 3,329 (the first twelve bits here) or more is not a key.
+        case("a hybrid key share with a coefficient at the modulus", "ssh-bad-key-share", hybrid(bytes([0x01, 0x0d]) + fair[2:]), kex=HYBRID)
+        case("a hybrid key share with every bit set", "ssh-bad-key-share", hybrid(b"\xff" * 1184 + fair[1184:]), kex=HYBRID)
+        case("a hybrid key share whose X25519 key is of low order", "ssh-bad-key-share", hybrid(bytes(1216)), kex=HYBRID)
+        if mlkem is None:
+            print("skip this `cryptography` has no ML-KEM: the cases that hold the hybrid's keys are not run")
+        else:
+            # A client that made the hybrid's keys by its own reading of the draft, with another ML-KEM, and is
+            # understood: the refusal is of what it asked, under those keys.
+            case("after the hybrid, a service that does not exist", "ssh-unknown-service", lambda c: (c.exchange(), c.send(bytes([5]) + string(b"ssh-connection"))), kex=HYBRID)
+            case("after the hybrid with AES-GCM, a service that does not exist", "ssh-unknown-service", lambda c: (c.exchange(), c.send(bytes([5]) + string(b"ssh-connection"))), kex=HYBRID, cipher=GCM)
+
+            def hybrid_session(c):
+                c.exchange()
+                c.login(good)
+                c.open_session()
+                c.request(b"shell")
+                c.expect(99)
+                for i in range(3):
+                    c.exchange()
+                    c.data(b"echo hybrid after re-key %d\n" % i)
+                    assert c.read_data(b"\n") == b"hybrid after re-key %d\n" % i
+                c.send(bytes([1]) + u32(11) + string(b"") + string(b""))
+            case("the hybrid: a login, a shell and three re-keys", "ssh-peer-disconnected", hybrid_session, kex=HYBRID)
         case("the connection protocol before any key", "ssh-strict-kex", lambda c: (c.send(c.kexinit()), c.send(bytes([90]) + string(b"session") + u32(0) * 3)))
         case("the same, from a client that is not strict", "ssh-unexpected-message", lambda c: (c.send(c.kexinit()), c.send(bytes([90]) + string(b"session") + u32(0) * 3)), strict=False)
         case("a client that only connects and leaves", "socket closed", lambda c: c.sock.shutdown(socket.SHUT_RDWR))

@@ -89,16 +89,38 @@ hardware generator. **A host that passes a constant has no security at all**, an
 
 | | offered | not offered |
 |---|---|---|
-| key exchange | `curve25519-sha256`, `curve25519-sha256@libssh.org` (the same thing) | everything else |
+| key exchange | `mlkem768x25519-sha256` (first), `curve25519-sha256`, `curve25519-sha256@libssh.org` (the same thing) | everything else |
 | host key | `ssh-ed25519` | RSA, ECDSA |
 | cipher | `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` | AES-128-GCM, AES-CTR with a MAC |
 | compression | `none` | zlib |
 | user authentication | `publickey` with `ssh-ed25519` | passwords, keyboard-interactive, host-based |
 | channels | one `session` at a time: `pty-req`, `shell`, `exec`, `window-change` | forwarding, agents, subsystems (SFTP), X11 |
 
-**[choice]** One of each, and two ciphers. OpenSSH has offered the first of each since 6.5 (2014), and a second
+**[choice]** One of each, two ciphers, and since cancho's `docs/mlkem.md` two key exchanges. OpenSSH has offered the first of each since 6.5 (2014), and a second
 algorithm is a second thing to get wrong. A client that shares none is refused with `ssh-no-common-algorithm`. A MAC
 name (`hmac-sha2-256`) is in KEXINIT and is never used: both ciphers carry their own tag.
+
+**The hybrid key exchange.** `mlkem768x25519-sha256` is ML-KEM-768 (`std.mlkem`, FIPS 203) and X25519 together,
+as OpenSSH has had it since 9.9 and prefers it since 10.0 **[read]** (its `kexmlkem768x25519.c`): the client sends
+an encapsulation key of 1,184 bytes and then its X25519 key, 1,216 bytes in message 30; this server answers a
+ciphertext of 1,088 bytes and then its X25519 key, 1,120 bytes; the shared secret is SHA-256 of ML-KEM's secret and
+then X25519's, and it goes into the exchange hash and the key derivation as a string, where `curve25519-sha256`'s
+goes as a number. A session's keys are then safe while either of the two holds, and someone who keeps today's
+traffic for a later quantum computer has to break ML-KEM as well. **It does not make the login post-quantum**: the
+host key and the user's key are Ed25519, which such a computer forges, but only at the time of the login and not
+afterwards from a recording.
+
+The server's list has the hybrid first, and **the exchange is the first name of the client's list that this server
+has** (RFC 4253 section 7.1), so a client that does not know the hybrid, or prefers the other, gets the other. A
+client that sends a share before the names are agreed (`first_kex_packet_follows`) guessed right only if its first
+name is this server's first; a share for the other exchange is then passed over, as the RFC says. *(This rule was
+wrong for an afternoon: with the hybrid first, Dropbear's client, which guesses `curve25519-sha256`, was held to
+its guess and the login failed. `interop` caught it; the unit test for it was written after.)* The server draws 32
+more bytes from its generator for the encapsulation, makes no ML-KEM key of its own and keeps none. A key ML-KEM
+refuses (a coefficient not reduced, FIPS 203 section 7.2) is `ssh-bad-key-share`, as an X25519 key of low order is.
+An exchange takes a region of about 20 KB while it runs (16,640 bytes are `std.mlkem`'s work area) and nothing
+after; the connection's own state does not grow, and the smallest buffer a host may ask for already holds the
+client's 1,216 bytes.
 
 *(Corrected: this section offered one cipher, and paramiko 5.1, which has no ChaCha20, was refused; the
 interoperation test checked that refusal. `aes256-gcm@openssh.com` was added for it, and the test now checks that
@@ -183,34 +205,53 @@ anything is indexed, and `scripts/hostile.py` (section 9) is the check.
 | `check` | the package type-checks with the example, and with the bare probe |
 | `bare` | the probe builds for `aarch64-none-elf`; its module calls and does not define exactly its four drivers; the object is an ELF |
 | `store` | the committed `.cancho-vcs` is what publishing `src` writes |
-| `tests` | `cancho test` over the four files of `tests/`, each with the number of tests it must pass (37 in all) |
+| `tests` | `cancho test` over the four files of `tests/`, each with the number of tests it must pass (42 in all) |
 | `interop` | `scripts/interop.py`: OpenSSH's client, asyncssh, Dropbear's client and paramiko against `examples/sshd` |
-| `hostile` | `scripts/hostile.py`: 33 connections from a client that misbehaves, each refused with the tag expected |
-| `run` | `scripts/bare_run.py`: the bare object, linked with `board.c`, run under `qemu-aarch64` and logged in to |
+| `hostile` | `scripts/hostile.py`: 44 checks (43 connections from a client that misbehaves, each refused with the tag expected, and the server still running) |
+| `run` | `scripts/bare_run.py`: the bare object, linked with `board.c`, run under `qemu-aarch64` and logged in to, by OpenSSH and by asyncssh over the hybrid |
 
 `.github/workflows/gate.yml` runs all of it on every push and pull request, with the compiler built from cancho's
 seed at the revision `cancho.toml` names. Its first run passed every stage, `run` included, in 7 minutes 36 seconds
 on `ubuntu-24.04`, of which 2 minutes 11 were the compiler (kept for the next run).
 
+A second job, `openssh-hybrid`, runs `interop` in a container of Ubuntu 25.10, whose OpenSSH has the hybrid
+(`ubuntu-24.04` has 9.6, which has not), with `INTEROP_NEED_HYBRID=1`: there a client without it fails the stage.
+
 `scripts/mutants.py` is not a stage: it removes one check at a time and runs the stage that must then fail.
 
 ## 9. Measured
 
-On Linux x86-64 (Xeon 2.1 GHz, 4 cores, clang 18.1.3), cancho at `e9cbde8`, at the commit that adds this section.
+On Linux x86-64 (Xeon 2.1 GHz, 4 cores, clang 18.1.3), cancho at the revision `cancho.toml` names, at the commit
+that adds the hybrid key exchange. *(The numbers of this section were first measured with cancho at `e9cbde8`;
+where one moved with the compiler and not with this package, it says so.)*
 
-**It interoperates.** `scripts/interop.py`, 20 checks, all pass:
+**It interoperates.** `scripts/interop.py`, 23 checks here and 26 where OpenSSH has the hybrid, all pass:
 
 - OpenSSH 9.6p1: a command and its output; exit statuses 7 and 127; a shell without a terminal, ended by end of
   input; a shell with a terminal (echo, prompt, `exit 3`); the user name; a key that is not authorized is refused
   (`Permission denied`); a client expecting another host key refuses the server; the client's own log says
   `will use strict KEX ordering`; 6,000 lines of output arrive intact across **13 re-keys** (`RekeyLimit=32K`);
   3 MiB of input pass the 1 MiB window.
-- asyncssh 2.24.1 and Dropbear 2022.83 each log in and run a command.
+- asyncssh 2.24.2 and Dropbear 2022.83 each log in and run a command. Dropbear's client guesses
+  `curve25519-sha256` and sends its share with its names: it gets that exchange.
+- **The hybrid, with a second implementation of it and of ML-KEM.** asyncssh offering only
+  `mlkem768x25519-sha256` (its ML-KEM is OpenSSL's, through `cryptography` 50.0.1) logs in, and 400 lines arrive
+  intact across a second exchange inside the session; its own log names the hybrid for both. The same with only
+  `curve25519-sha256`, and OpenSSH with only `curve25519-sha256`: a client without the hybrid loses nothing.
+- **The hybrid, with OpenSSH.** OpenSSH 9.6p1, which is what this machine and `ubuntu-24.04` have, does not have
+  it, and its three checks are skipped here. They run in the workflow's `openssh-hybrid` job (section 8), with
+  OpenSSH 10.2p1 (and passed with 10.0p2 in that job's first run): told to use only the hybrid, it runs a command
+  and its log names the exchange; left to choose, its log names the hybrid again and it warns of nothing; and
+  6,000 lines arrive intact across 13 re-keys by the hybrid. **These were seen in CI and not on the machine this
+  was written on.** *(Corrected: a fourth check held the same client to `curve25519-sha256` and expected its warning
+  about an exchange that is not post-quantum, as the control of "warns of nothing". OpenSSH prints that warning only
+  when `KexAlgorithms` was not set (`sshconnect.c`, `ssh_login` **[read]**, 10.2p1), so the client so held warned of
+  nothing, and the check was taken out. The control would need a server without the hybrid; it is not made.)*
 - OpenSSH with `Ciphers=aes256-gcm@openssh.com`: a command, and the same 6,000 lines across 13 re-keys. With both
   ciphers listed and AES-GCM first, AES-GCM is what the client's log says was agreed.
 - paramiko 5.1.0 logs in and runs a command, and its transport says the cipher is `aes256-gcm@openssh.com`.
 
-**It refuses.** `scripts/hostile.py`, 33 connections from `scripts/minissh.py`, a client written from the RFCs with
+**It refuses.** `scripts/hostile.py`, 44 checks, 43 of them connections from `scripts/minissh.py`, a client written from the RFCs with
 Python's `cryptography` and not from this code: a changed bit in a sealed packet and a changed tag
 (`ssh-bad-mac`); a replayed packet; a client that does not reset its sequence number; a forged signature, a
 signature over another session's identifier, a stranger's key, a changed signature byte (each a failure, and the
@@ -219,19 +260,27 @@ is not a login; a password; channels before a login; data for a channel that is 
 session, SFTP and an unknown message (each declined, and the session still works); a command longer than the host
 keeps; data in the middle of a re-key; three re-keys by the client with the session used between them. Five are
 over AES-GCM: a changed bit, a changed length (it is in the clear, and authenticated), a replayed packet, a nonce
-used twice, and a login with a shell and three re-keys. The server
-process is running after all of them.
+used twice, and a login with a shell and three re-keys. Eleven are of the hybrid, for which the client has ML-KEM
+from `cryptography`: a share one byte short and one byte long; each exchange's share where the other was agreed; an
+encapsulation key with a coefficient at the modulus, and one with every bit set; an X25519 key of low order behind
+a good encapsulation key (each `ssh-bad-key-share`); a full hybrid exchange under each cipher, then a service that
+does not exist; and a login with a shell and three re-keys. The server process is running after all of them.
 
 **No input reached a trap.** Besides the above, `tests/server_test.cho` feeds 4,000 connections of generated bytes
 after a good identification line, half of them shaped as a packet: 3,000 or more are refused with a tag and none
 traps. *(This is not a fuzzer with coverage; it is 4,000 inputs.)*
 
 **The bare target.** `cancho build tests/probes/bare.cho examples/sshd/shell.cho src/*.cho --std --target
-aarch64-none-elf --emit obj`: an ELF object of 163,796 bytes of text (145,714 before AES-GCM) whose undefined symbols are
+aarch64-none-elf --emit obj`: an ELF object of 148,959 bytes of text (135,188 without the hybrid, with the same
+compiler: `std.mlkem` and `std.keccak` are 13,771; with cancho at `e9cbde8` it was 163,796) whose undefined symbols are
 `__cancho_heap_start`, `__cancho_heap_end` and the probe's four `board_` functions (`llvm-nm -u`). Linked with
 `tests/probes/board.c` by `aarch64-linux-gnu-gcc -static` and run under `qemu-aarch64` 8.2, OpenSSH logs in to it:
 a command, a shell with an exit status, a command over AES-256-GCM, and 3,000 lines across re-keys
-(`RekeyLimit=16K`). This runs the bare
+(`RekeyLimit=16K`); and asyncssh, offering only the hybrid, logs in and runs a command, which is the one place the
+AArch64 code LLVM makes of `std.mlkem` is run against another implementation (cancho's `docs/mlkem-audit.md` could
+not check that code's instructions). The bare runtime has had `malloc` and `free` of its own since cancho's
+`docs/freestanding.md` section 8, so `scripts/bare_run.py` keeps those names local to the object before linking it
+with a C library that has them too. This runs the bare
 runtime, regions out of the link's heap, `-mstrict-align` and AArch64 code generation. It is **not** a kernel, an
 MMU-off boot or a real network: those are cancho-os's.
 
@@ -253,26 +302,30 @@ imports `ssh_server` and calls `ssh.start` built and ran. *(Corrected: this said
 which is what was run before the first push.)*
 
 **Cost**, `examples/sshd` on the machine above, from `/proc/<pid>/stat`: 50 logins that each run one command cost
-380 ms of the server's CPU, **7.6 ms a login** (a key pair, a shared secret, a signature and a verification). 10.6 MB
+380 ms of the server's CPU, **7.6 ms a login** (a key pair, a shared secret, a signature and a verification),
+with cancho at `e9cbde8`. With the compiler pinned now, and asyncssh as the client: 1,000 logins over
+`curve25519-sha256` cost 800 and 850 ms in two runs, and 1,000 over the hybrid 1,010 and 910 ms: **0.8 ms a login
+and about 0.1 ms more for the hybrid**, which is one ML-KEM encapsulation (94 µs in cancho's
+`docs/mlkem-results.md`). *(Why a login is nine times cheaper than it was at `e9cbde8` was not looked into here;
+the compiler and its library moved, this package's login did not.)* 10.6 MB
 in and 10.1 MB out through a shell without a terminal cost 190 ms: about **100 MB/s** of ChaCha20-Poly1305, in place.
 Not measured on a Raspberry Pi.
 
-**The tests fail when the code is wrong, once one was added.** `scripts/mutants.py`, 25 mutants, each the package
-with one check taken out, and for each the stage that must then fail. **24 were caught and one survived**: with
-the server's own order of ciphers deciding instead of the client's, every check passed, because no client in
-`interop` offered both ciphers with AES-GCM first. A check was added that does (`a client that lists AES-GCM first
-gets it`), and that mutant is caught now. By `hostile`, 11: the tag is not compared; a packet with a bad tag is
-decrypted anyway; any signature logs in; failed logins are not counted; a key query logs in; a re-key replaces the
-session identifier; channel data is taken during a re-key; a second session is opened over the first; the
-connection protocol is open before a login; AES-GCM's tag is not looked at; its nonce does not move after a packet
-is opened. By `interop`, 7: the signature is not over the session identifier; the host's refusal is not obeyed;
-the sequence number is not reset at NEWKEYS; the window is never raised; the exchange hash leaves out this server's
-KEXINIT; AES-GCM's nonce does not move after a packet is sealed; the cipher is the server's first. By `tests`, 7:
-strict key exchange does not look at the first packet; it lets IGNORE through; a zero shared secret is accepted;
-the padding of a packet is not checked; a packet may be longer than the buffer; AES-GCM's length is not
-authenticated; SHA-256 rotates by one bit too few. *(Corrected twice: this paragraph was first a description
-committed before the run finished, then "all 20 were caught", which was true of the 20 there were.)* The mutants
-are the checks their author thought of; the survivor is what that is worth.
+**The tests fail when the code is wrong, once one was added.** `scripts/mutants.py`, each mutant the package with
+one check taken out, and for each the stage that must then fail. At first, of 25, **24 were caught and one
+survived**: with the server's own order of ciphers deciding instead of the client's, every check passed, because no
+client in `interop` offered both ciphers with AES-GCM first. A check was added that does (`a client that lists
+AES-GCM first gets it`), and that mutant is caught now. *(Corrected twice: this paragraph was first a description
+committed before the run finished, then "all 20 were caught", which was true of the 20 there were.)*
+
+With the hybrid there are **34, and all 34 are caught**, run on the tree of this change: 16 by `hostile`, 7 by
+`interop`, 11 by `tests`. Nine are the hybrid's: the exchange is the server's first name and not the client's; a
+guess of a name that is not the server's first is taken as right; the secret goes into the hashes as a number; the
+secret is X25519's alone; it is ML-KEM's alone; the two are hashed in the other order; a key ML-KEM refuses is
+taken; the exchange hash leaves out the ciphertext; the share may be a byte long. Two of the 25 had gone stale
+with this change (their text was no longer in the source) and were written again; the script says `STALE` and
+fails when that happens, which is how it was seen. The mutants are the checks their author thought of; the
+survivor of the first run is what that is worth.
 
 ## 10. What this does not do
 
@@ -280,6 +333,8 @@ are the checks their author thought of; the survivor is what that is worth.
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.
+- **The login is not post-quantum.** Only the key exchange is hybrid (section 3). Ed25519 signs the host and the
+  user; ML-DSA is not in cancho, nor in OpenSSH's protocol yet.
 - **No server-initiated re-key**, no passwords, no second channel, no SFTP, no forwarding, no banner, no extension
   negotiation (`ext-info`) (section 3).
 - **Not reviewed.** Nobody but its author has read this code, and it has not been run on a Raspberry Pi: the bare

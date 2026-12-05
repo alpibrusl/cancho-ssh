@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sshd_fixture import Server  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HYBRID = "mlkem768x25519-sha256"
 failed = []
 
 
@@ -43,9 +44,38 @@ def main():
         r = ssh(server, "echo", "hello from cancho")
         check("a command runs and its output comes back", r.returncode == 0 and r.stdout == b"hello from cancho\n", repr((r.returncode, r.stdout, r.stderr[-400:])))
         log = r.stderr.decode("utf-8", "replace")
+        # A client that has the hybrid lists it before `curve25519-sha256` (OpenSSH 9.9 and later), and gets it.
+        kexes = subprocess.run(["ssh", "-Q", "kex"], capture_output=True).stdout.decode().split()
+        hybrid = HYBRID in kexes
         check("the algorithms are the four offered",
-              "kex: algorithm: curve25519-sha256" in log and "host key algorithm: ssh-ed25519" in log
+              "kex: algorithm: %s\n" % (HYBRID if hybrid else "curve25519-sha256") in log.replace("\r", "") and "host key algorithm: ssh-ed25519" in log
               and log.count("cipher: chacha20-poly1305@openssh.com") == 2, log[-1500:])
+
+        # The hybrid key exchange, with OpenSSH's client: the judge `docs/design.md` section 10 names. A client
+        # older than 9.9 has not got it; INTEROP_NEED_HYBRID=1 (the workflow's job with a newer client) makes that a
+        # failure and not a skip.
+        if hybrid:
+            r = ssh(server, "echo", "hybrid", options=["KexAlgorithms=" + HYBRID])
+            log = r.stderr.decode("utf-8", "replace")
+            check("OpenSSH agrees %s and runs a command" % HYBRID, r.returncode == 0 and r.stdout == b"hybrid\n"
+                  and "kex: algorithm: %s" % HYBRID in log, repr((r.returncode, r.stdout, log[-600:])))
+            # Left to choose, with its log: the hybrid is what it agrees, and it prints no warning. OpenSSH 10.1 and
+            # later warn after an exchange that is not post-quantum, but only when KexAlgorithms was not set
+            # (sshconnect.c, `ssh_login`), so holding this client to the other exchange would show no warning either:
+            # the control of this check needs a server without the hybrid, and is not made here.
+            r = ssh(server, "echo", "quiet", verbose="-q")
+            r2 = ssh(server, "echo", "plain")
+            log = r2.stderr.decode("utf-8", "replace")
+            check("OpenSSH's own choice is the hybrid, and it warns of nothing", r.returncode == 0 and r.stdout == b"quiet\n"
+                  and r2.returncode == 0 and "kex: algorithm: %s" % HYBRID in log and "post-quantum" not in log and "WARNING" not in log,
+                  repr((r.returncode, r2.returncode, log[-600:])))
+        elif os.environ.get("INTEROP_NEED_HYBRID") == "1":
+            check("OpenSSH's client here has %s" % HYBRID, False, " ".join(kexes))
+        else:
+            print("skip OpenSSH's client here has no %s (9.9 or later has)" % HYBRID)
+        r = ssh(server, "echo", "classic", options=["KexAlgorithms=curve25519-sha256"])
+        check("a client that offers only curve25519-sha256 still logs in", r.returncode == 0 and r.stdout == b"classic\n"
+              and b"kex: algorithm: curve25519-sha256" in r.stderr, repr((r.returncode, r.stdout, r.stderr[-400:])))
 
         r = ssh(server, "exit", "7")
         check("the exit status of a command is the client's", r.returncode == 7, repr((r.returncode, r.stderr[-300:])))
@@ -88,6 +118,12 @@ def main():
         check("output survives %d re-keys" % rekeys, r.returncode == 0 and r.stdout == expected and rekeys >= 5,
               repr((r.returncode, len(r.stdout), len(expected), rekeys, r.stderr[-400:])))
 
+        if hybrid:
+            r = ssh(server, "-T", stdin=lines, options=["RekeyLimit=32K", "KexAlgorithms=" + HYBRID], verbose="-vv", timeout=180)
+            rekeys = r.stderr.count(b"SSH2_MSG_NEWKEYS sent") - 1
+            check("with the hybrid, output survives %d re-keys" % rekeys, r.returncode == 0 and r.stdout == expected and rekeys >= 5,
+                  repr((r.returncode, len(r.stdout), len(expected), rekeys, r.stderr[-400:])))
+
         r = ssh(server, "echo", "gcm", options=["Ciphers=aes256-gcm@openssh.com"])
         check("OpenSSH with AES-256-GCM runs a command", r.returncode == 0 and r.stdout == b"gcm\n"
               and r.stderr.count(b"cipher: aes256-gcm@openssh.com") == 2, repr((r.returncode, r.stdout, r.stderr[-400:])))
@@ -125,6 +161,51 @@ def main():
                 check("asyncssh %s logs in and runs a command" % asyncssh.__version__, got[0] == "carol\n" and got[1] == 0, repr(got))
             except Exception as e:  # noqa: BLE001
                 check("asyncssh %s logs in and runs a command" % asyncssh.__version__, False, repr(e))
+
+            # The hybrid with a second implementation of it, and of ML-KEM: asyncssh's, where it has one. 400 lines
+            # under a limit of 4 KiB, so the exchange is made again inside the session (asyncssh does it once). The
+            # client offers one name, and its log says which exchange it began, each time.
+            import logging
+
+            class Exchanges(logging.Handler):
+                def __init__(self):
+                    super().__init__()
+                    self.names = []
+
+                def emit(self, record):
+                    line = record.getMessage()
+                    if "Key exchange alg:" in line:
+                        self.names.append(line.split(":")[-1].strip())
+            exchanges = Exchanges()
+            logging.getLogger("asyncssh").addHandler(exchanges)
+            logging.getLogger("asyncssh").setLevel(logging.DEBUG)
+            asyncssh.set_debug_level(2)
+
+            async def asyncssh_kex(name):
+                async with asyncssh.connect("127.0.0.1", port=server.port, username="carol", client_keys=[server.identity],
+                                            known_hosts=server.known_hosts, agent_path=None, config=None,
+                                            kex_algs=[name], rekey_bytes=4096) as conn:
+                    done = await conn.run(input="".join("echo line %04d of the hybrid's re-key check, padded to count\n" % i for i in range(400)))
+                    return done.stdout, done.exit_status
+            want = "".join("line %04d of the hybrid's re-key check, padded to count\n" % i for i in range(400))
+            for name in (HYBRID, "curve25519-sha256"):
+                if name.encode() not in asyncssh.kex.get_kex_algs():
+                    if os.environ.get("INTEROP_NEED_HYBRID") == "1":
+                        check("asyncssh %s has %s" % (asyncssh.__version__, name), False)
+                    else:
+                        print("skip asyncssh %s has no %s" % (asyncssh.__version__, name))
+                    continue
+                exchanges.names = []
+                try:
+                    got = asyncio.run(asyncio.wait_for(asyncssh_kex(name), 60))
+                    made = len(exchanges.names)
+                    check("asyncssh agrees %s, and its output survives %d re-keys" % (name, made - 1),
+                          got[0] == want and got[1] == 0 and made >= 2 and set(exchanges.names) == {name}, repr((len(got[0]), got[1], exchanges.names)))
+                except Exception as e:  # noqa: BLE001
+                    check("asyncssh agrees %s, and its output survives re-keys" % name, False, repr(e))
+            asyncssh.set_debug_level(1)
+            logging.getLogger("asyncssh").removeHandler(exchanges)
+            logging.getLogger("asyncssh").setLevel(logging.WARNING)
 
         if shutil.which("dbclient") is None or shutil.which("dropbearconvert") is None:
             print("skip dropbear's client is not installed")
