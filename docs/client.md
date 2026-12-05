@@ -1,6 +1,7 @@
 # An SSH client with no system under it
 
-> **Status: designed, not built.** Nothing in `src/` changes with this document. Asked by the owner on 2026-12-05,
+> **Status: designed, not built; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05).
+> Nothing in `src/` changes with this document. Asked by the owner on 2026-12-05,
 > after the hybrid key exchange was seen on the real Pi 4 and the question was whether cancho-ssh has a client: it
 > has not ([`design.md`](design.md) section 10, "No client"). Claims are marked **[measured]** (run, with the command),
 > **[read]** (from a source named beside it), **[choice]** (a decision of this design, which a person may overturn) or
@@ -139,7 +140,7 @@ both roles, 1,152 bytes, costs the server 128 bytes a connection (512 for cancho
   one `CHANNEL_FAILURE`, `IGNORE` and `DEBUG` are passed over, `EXT_INFO` too **[choice]**: refusing what a server
   is allowed to send is a login that fails for nothing.
 
-**The setting** **[choice, decision 1]**: `pq_off()`, `pq_offer()` (the default) and `pq_require()`, as cancho's TLS
+**The setting** **[decided, section 12]**: `pq_off()`, `pq_offer()` (the default) and `pq_require()`, as cancho's TLS
 client has (`tls.set_post_quantum`). `offer` lists the hybrid first and `curve25519-sha256` after it. `require` lists
 the hybrid alone, and a server without it is `ssh-no-common-algorithm`, the refusal of any two lists with nothing in
 common; a host that wants to tell its user why knows the setting it chose. Unlike TLS there is no share to save: SSH sends the share
@@ -207,11 +208,11 @@ reply wanted (answered); 17 lines before the identification.
 
 ## 9. What is cancho-os's, not this package's
 
-Written here so that the kernel's design starts from the questions, not decided here:
+Written here so that the kernel's design starts from the questions; only the first is decided here (section 12):
 
 - **Where the user's key lives.** cancho-os's rule for a secret a program uses (its `CLAUDE.md`, TLS: "A secret
   reaches a program as its INPUT, never as a word of the line nor as a file") points at the key as input. A file
-  like `HOSTKEY.BIN` that the shell never shows is the other way. It is a decision with the owner.
+  like `HOSTKEY.BIN` that the shell never shows is the other way. *Decided: input (section 12, point 5).*
 - **Which hosts the board knows**: a file of name and key, written at the console only, as `BOOT.TXT` is, is one
   answer; a key typed on the line is another. Either way `host_decide` is the kernel's, and an unknown host is no.
 - **Who may run it**: a connection out is `may_connect` and `net:` grants already (`network-out.md`); a login to
@@ -245,16 +246,23 @@ About 1,200 lines of cancho for slices 1 to 4, by the server's measure (its `kex
 `server.cho` are 1,543 lines **[measured]**, `wc -l src/*.cho` at `6357f22`), and less, since the client has fewer
 rules to enforce than to obey. No file near 2,000.
 
-## 12. Decisions for a person
+## 12. Decisions, taken
 
-1. **The setting**, `off`/`offer`/`require`, with `offer` the default: the same three words as TLS (section 4).
-2. **One layout for both roles**, at 128 bytes a connection to the server (section 3), or a layout per role.
-3. **The client re-keys on its own** at 1 GiB or 2^31 packets (section 4), or never, leaving long sessions to the
-   server's schedule.
-4. **`examples/ssh`'s known hosts**: OpenSSH's `known_hosts` lines in plain text with `ssh-ed25519` keys only (hashed
-   names, `|1|...`, need HMAC-SHA1 and are refused with a message), and an unknown host refused, never added on first
-   sight. Or a file of its own.
-5. **cancho-os's program**: whether to start slice 6 at all, and where its key lives (section 9).
+The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as it was proposed:
+
+1. **The setting** is `pq_off()`, `pq_offer()` and `pq_require()`, with `offer` the default: the same three words as
+   cancho's TLS client (section 4).
+2. **One layout for both roles**: the fixed part is 1,152 bytes for the server too, 128 bytes more a connection
+   (section 3). Slice 1 shows the server unchanged in behaviour with it.
+3. **The client re-keys on its own**, after 1 GiB either way or 2^31 packets, and answers a server's `KEXINIT` at any
+   time (section 4).
+4. **`examples/ssh` reads OpenSSH's `known_hosts`**, plain lines with `ssh-ed25519` keys only. A hashed name
+   (`|1|...`, HMAC-SHA1) is refused with a message saying so, and a host that is not in the file is refused, never
+   added on first sight: the example has no `--accept-new`.
+5. **cancho-os's program is built, as slice 6, after slices 1 to 5**, from a design of its own in cancho-os that
+   starts from section 9. Its user key reaches it as the program's **input**, the rule cancho-os already has for a
+   secret a program uses (as `fetch --header-in` and `agent --key-in` take theirs), never as a word of the line or a
+   file. Which hosts it knows, its grant and its record line are that design's.
 
 ## 13. What this does not design
 
