@@ -2,6 +2,8 @@ edition 7;
 import std.ed25519;
 import std.test;
 import ssh_server as ssh;
+import ssh_sha256 as sha;
+import ssh_slot as slot;
 import ssh_wire as wire;
 
 // The server, fed by hand: what it says first, and what it refuses before any key is agreed. Everything here is in
@@ -99,6 +101,35 @@ fn test_start_refuses_slices_that_are_too_short() -> [] int {
         test.assert_eq(ssh.start(ints, bytes, key, key[0..31], key), wire.bad_start());
         test.assert_eq(ssh.start(ints, bytes, key, key, key[0..31]), wire.bad_start());
         test.assert_eq(ssh.start(ints, bytes, key, key, key), 0);
+    }
+    return 0;
+}
+
+// The layout both roles share (docs/client.md section 3): the client's places follow the server's without overlap, and
+// a server leaves them zero, whatever the slices held before `start`.
+fn test_the_client_places_are_apart_and_zero_on_a_server() -> [] int {
+    test.assert(slot.i_sha() + sha.state_len() <= slot.i_read_cipher());
+    test.assert(slot.i_next_write_cipher() < slot.i_role());
+    test.assert_eq(slot.i_pq(), slot.i_role() + 1);
+    test.assert_eq(slot.i_exit_status(), slot.i_pq() + 1);
+    test.assert_eq(slot.i_since_kex(), slot.i_exit_status() + 1);
+    test.assert_eq(slot.i_read_gcm(), slot.i_since_kex() + 1);
+    test.assert(slot.b_command() + slot.command_cap() <= slot.b_peer_host_key());
+    test.assert_eq(slot.b_x25519_secret(), slot.b_peer_host_key() + 32);
+    test.assert_eq(slot.b_mlkem_seed(), slot.b_x25519_secret() + 32);
+    test.assert_eq(slot.fixed_len(), slot.b_mlkem_seed() + 64);
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 5);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(5));
+        test.assert_eq(begin(ints, bytes), 0);
+        test.assert_eq(ints[slot.i_role()], slot.role_server());
+        test.assert_eq(ints[slot.i_pq()], 0);
+        test.assert_eq(ints[slot.i_exit_status()], 0);
+        var k = slot.b_peer_host_key();
+        while k < slot.fixed_len() {
+            test.assert_eq(int_of(bytes[k]), 0);
+            k = k + 1;
+        }
     }
     return 0;
 }

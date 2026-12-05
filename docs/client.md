@@ -1,7 +1,7 @@
 # An SSH client with no system under it
 
-> **Status: designed, not built; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05).
-> Nothing in `src/` changes with this document. Asked by the owner on 2026-12-05,
+> **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slice 1 built**
+> (section 11): the layout, `kex`'s five functions public, the refusal codes; no client code yet. Asked by the owner on 2026-12-05,
 > after the hybrid key exchange was seen on the real Pi 4 and the question was whether cancho-ssh has a client: it
 > has not ([`design.md`](design.md) section 10, "No client"). Claims are marked **[measured]** (run, with the command),
 > **[read]** (from a source named beside it), **[choice]** (a decision of this design, which a person may overturn) or
@@ -95,8 +95,21 @@ clients today. Making it role-aware would touch every line those checks hold; ad
 **The fixed part grows by 128 bytes for both roles** **[choice]**: `bytes` keeps 1,024 bytes of fixed state, of which
 1,008 are used **[read]** (`slot.cho`: the command ends at 752 + 256). The client needs 32 bytes for the server's host
 key, 32 for its X25519 secret and 64 for ML-KEM's seed between its share and the server's reply. One layout for
-both roles, 1,152 bytes, costs the server 128 bytes a connection (512 for cancho-os's four sessions) and keeps
-`bytes_len` one function. The places a role does not use are zero.
+both roles, 1,152 bytes, costs the server 128 bytes a connection and keeps `bytes_len` one function. The places a
+role does not use are zero. **Corrected (slice 1):** this said "512 for cancho-os's four sessions"; cancho-os parks a
+session's `bytes` one byte a word and its `ints` too (`sshd.place_size`, cancho-os `src/sshd.cho`) **[read]**, so
+each of its four places grows by 130 words, 520 words in all, 4,160 bytes of `k`, which `k` must have room for when
+cancho-os moves its pin.
+
+**As built (slice 1)** **[read]** (`src/slot.cho`): `bytes` 1,024 `b_peer_host_key`, 1,056 `b_x25519_secret`,
+1,088 `b_mlkem_seed`, `fixed_len()` 1,152. The four places of `ints` are 126 `i_role` (`role_server()` 0,
+`role_client()` 1), 127 `i_pq` (the setting), 128 `i_exit_status`, 129 `i_since_kex` (bytes either way since the
+last exchange, for section 4's re-key), and the AES-GCM contexts move from 128 to 130: `ints_len()` is 388, not 386.
+
+**Not placed yet** **[to see, slice 3]**: section 5 keeps a banner's first 256 bytes, and the 128 bytes above do
+not hold it. While a banner can come the command (`b_command`, 256 bytes) is still kept and the server's
+identification line (`b_vc`) is still wanted for the hash only until the first exchange ends; slice 3 decides
+where it goes, or keeps less, and says so here.
 
 ## 4. The protocol, from this side
 

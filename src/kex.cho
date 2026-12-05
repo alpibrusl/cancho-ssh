@@ -145,7 +145,7 @@ pub fn send_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     return 0;
 }
 
-fn hash_string[&st, &s](st: &!st [int], s: &s [byte]) -> [] int {
+pub fn hash_string[&st, &s](st: &!st [int], s: &s [byte]) -> [] int {
     sha.update_u32(st, len(s));
     return sha.update(st, s);
 }
@@ -271,7 +271,7 @@ fn hash_mpint[&st, &k](st: &!st [int], k: &k [byte]) -> [] int {
 }
 
 // The shared secret `k` into the hash: a string for the hybrid, an `mpint` otherwise.
-fn hash_secret[&st, &k](st: &!st [int], k: &k [byte], hybrid: bool) -> [] int {
+pub fn hash_secret[&st, &k](st: &!st [int], k: &k [byte], hybrid: bool) -> [] int {
     if hybrid {
         return hash_string(st, k);
     }
@@ -280,7 +280,7 @@ fn hash_secret[&st, &k](st: &!st [int], k: &k [byte], hybrid: bool) -> [] int {
 
 // The 64-byte key for `letter` (RFC 4253 section 7.2): HASH(K || H || letter || session_id), then
 // HASH(K || H || the first half).
-fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], session: &s [byte], letter: int, out: &!o [byte]) -> [] int {
+pub fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], session: &s [byte], letter: int, out: &!o [byte]) -> [] int {
     sha.init(st);
     hash_secret(st, k, hybrid);
     sha.update(st, h);
@@ -296,7 +296,7 @@ fn derive[&st, &k, &h, &s, &o](st: &!st [int], k: &k [byte], hybrid: bool, h: &h
 
 // The key of one direction, into the 64 bytes at `at`. ChaCha20-Poly1305: the 64 bytes of `key_letter`. AES-GCM:
 // 32 bytes of `key_letter`, then at 32 the 12-byte nonce, which is the first 12 bytes of `iv_letter`.
-fn next_key[&st, &k, &h, &b](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], bytes: &!b [byte], iv_letter: int, key_letter: int, which: int, at: int) -> [] int {
+pub fn next_key[&st, &k, &h, &b](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [byte], bytes: &!b [byte], iv_letter: int, key_letter: int, which: int, at: int) -> [] int {
     region r {
         let session = alloc_slice[r](32, byte_of(0));
         let made = alloc_slice[r](64, byte_of(0));
@@ -314,7 +314,7 @@ fn next_key[&st, &k, &h, &b](st: &!st [int], k: &k [byte], hybrid: bool, h: &h [
 
 // Puts the key at `from` in use at `to`, for the cipher `which`: an AES-GCM key is prepared into the `ctx` words
 // of `ints`, and its bytes cleared.
-fn install[&i, &b](ints: &!i [int], bytes: &!b [byte], from: int, to: int, which: int, ctx: int) -> [] int {
+pub fn install[&i, &b](ints: &!i [int], bytes: &!b [byte], from: int, to: int, which: int, ctx: int) -> [] int {
     copy_into(bytes[to..to + 64], bytes[from..from + 64]);
     slot.zero(bytes, from, 64);
     if which == slot.cipher_gcm() {

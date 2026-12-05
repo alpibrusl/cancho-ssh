@@ -46,7 +46,8 @@ connection as it has room. With SSH between, the same function becomes the loop 
   line, and to the three `cancho test` lines only if a test wants them. (`cancho add`, [`design.md`](design.md)
   section 9, is the other way, and needs the kernel to have a `cancho.toml`, which it does not **[read]**.)
 - **Memory.** The shell's region holds its buffers already, about 12 KB **[read]**. A connection is
-  `ssh.ints_len()` words (386, so 3,088 bytes) and `ssh.bytes_len(4096)` bytes (9,296), or 17,488 for packets of 8,192. A
+  `ssh.ints_len()` words (388, so 3,104 bytes) and `ssh.bytes_len(4096)` bytes (9,424), or 17,616 for packets of 8,192
+  (two words and 128 bytes more since the client's layout, [`client.md`](client.md) section 3). A
   region is one 64 KiB chunk, so both fit beside what is there; if they come not to, a second region inside the
   first is the way.
 - **The hybrid key exchange** (`mlkem768x25519-sha256`, [`design.md`](design.md) section 3) asks nothing more of
