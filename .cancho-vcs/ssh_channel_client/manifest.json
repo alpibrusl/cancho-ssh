@@ -1,0 +1,82 @@
+{
+  "entries": {
+    "2833771771ed01c40dedf4892256aa6eb61c8dcca37fc6d56da79a7405fda837": {
+      "name": "on_confirmation",
+      "stage_id": "375b7e086484df70309942e6e706358456278aa2a3b612cf08c9e010826abaf7",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "2aaa4e8aaf2e70911d8148f209b7ea3b231ae98f6c7e08b794f39346ede17f6b": {
+      "name": "step",
+      "stage_id": "d7970c3838848db90a489741373ff2a8c6232636450248c57883755b510d92a8",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "4136cca9eb46be7832899a05619dd339a8728fce96a9b6cf556207331509c7a8": {
+      "name": "on_open_failure",
+      "stage_id": "cd656921478a8612463b4e7eccf4e589889eabbae39266b74b82b7ea7c2c4fc0",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "51e43832c32189284244abcf6191673b86fd4d7cc37511116150892d90c0c6fa": {
+      "name": "consume",
+      "stage_id": "6dd58503208f3d8cb640c760891e63b9ff2037e14821779febf05bfcde292ca2",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "5772abf0ccad7be9a0daf369a8d0f7f8b5e62290caeb379ce279c62b7003cca7": {
+      "name": "data_max",
+      "stage_id": "5a4a10b4419423687b995338d1338ca1131676a96822afb5f95f8424a2a36278",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "5897078d3e4dcb29d8fc72278b04056730909016c2b03d5586124c94b30917aa": {
+      "name": "on_data",
+      "stage_id": "1ee07aa3223969bb6944346ee2b1d294603ae9871b3b2e531eb8173a912fc0eb",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "680c358c53831860a05c9d22dbc4da1dfd9a2d810a3162474fc6c898a7a808ac": {
+      "name": "send_numbers",
+      "stage_id": "ecbab66a026e4aae6455674e3722c06d5fa13acbd00c052be4c0330528a92f99",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "6d376d4731cd4665ed21d725553d837abf432de56f59fd74bb2735edad59f40d": {
+      "name": "on_close",
+      "stage_id": "80b7d579d0d5b8d191c259d09fc95bff72e282d082a34a3ba98c5ae207c3ac22",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "79b52ea7997c3d85913ded57d04818a89cd5e73b1175d08f3795756c5ba18901": {
+      "name": "for_open_channel",
+      "stage_id": "8ce60c0119c9ab0f52138d495611b4845b049e7ea392ac6cef6c074410f8cc52",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "952ee47e90ac03093a4a7283fe8de6bb2391c128a54c06326502a093e4cb7875": {
+      "name": "can_send",
+      "stage_id": "b4244ea1dceaab61c45186cc05aa1128d0fb36c477cc3adfd01a381f966a8a44",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "adc548095a1795ce51b2d7d0b31d347836396c64a962689149c7a21816badbfc": {
+      "name": "on_request",
+      "stage_id": "66107dbb4a3d9140c0c69fdc4486c0d4e80edac217a9760ebc26e6294fae7cba",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "c40116fa7116612b2ea7e657caaf086707456dfa822a67b7cfd957617d85c24c": {
+      "name": "send_open",
+      "stage_id": "410a2d345f367a9ad1489a66497e154123c52e66f8b2a46c77d8346d073b8df2",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    },
+    "c64ea8e4e7bdbbc2e7a0bb670199168cd493587484c4af776ba38242cc0fa7e2": {
+      "name": "on_answer",
+      "stage_id": "27e59a9297ae2fc88011e0e998d0049efcaf9d00f5ecd636d84bb56766f1e6dc",
+      "source_hash": "45536ef4300c6f5f18f339edde3fc48bd74accba9757df90c1ada4f33b844192",
+      "uses_std": false
+    }
+  }
+}

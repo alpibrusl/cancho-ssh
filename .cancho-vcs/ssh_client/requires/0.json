@@ -2,15 +2,40 @@
   "store": "../ssh_auth_client",
   "lock": {
     "entries": {
+      "key_name": {
+        "sig_id": "19de33043023837348b137aa33d4081972c1d04612585d602c05f0ac1343f2e5",
+        "stage_id": "05cd3a628327996fd56a9f620c91100f9d36a87eabbf7407e51799035eb1c118",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
+      },
+      "on_banner": {
+        "sig_id": "aec2da0eb277fb9dbb704906703f567453e3bc206dcb5f4cbe9e1ae0cfcad67e",
+        "stage_id": "3f9e0fbfffa663789dfcd1931af828b3539c49611749c072a5d2de9d69b3febd",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
+      },
+      "on_failure": {
+        "sig_id": "f4d499aa2132ee97beba0e9aa7139f3bd597975cfd7500db35af62b2175e341e",
+        "stage_id": "aaefc5bc004fd36a45de584f815e4fb74798a1f6ec3a506580336c4db0de65a7",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
+      },
       "on_service_accept": {
         "sig_id": "1989f90e6a6979391e8b5bd438e4163ac203ee904c631db6c62cbf77e499694c",
-        "stage_id": "462a70ecf570e8889fb2cc7a98c68342bdcb7e654b5f3bad5a21788288395509",
-        "source_hash": "d3f76b0ee2d8cac3f9bdc3d9f92a77d10001be02f6b74f3630dd7c286a46509d"
+        "stage_id": "b40eb037fa98a1d83b5f09556dcfb6a4fca88f9e3a54a82301cb5ab4158d5ce3",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
+      },
+      "on_success": {
+        "sig_id": "f70a616d97c73179125c739d35f5607f1eadd443900bba759f96ad644b0e0dd3",
+        "stage_id": "bce9014f84a6e832f2d50f2bdea0334aa02af757b83a28e34c26f24050221d17",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
+      },
+      "send_request": {
+        "sig_id": "622c70ed57f68ae5f8308a098af9ee35fe572cb151b1f3dc789b7e10d60f5709",
+        "stage_id": "0eba39761b9984bd2dfdba79c5872d54661c8e8e871ec5c1ac680e80efe2ccb5",
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
       },
       "send_service_request": {
         "sig_id": "7015aab47c8bfef90f48b011796788254eb69516ff6d219e794ca829ffc61aef",
         "stage_id": "6027548081285b38c267c4be2de5157da9b6dd8464f758cf3e139cece137f816",
-        "source_hash": "d3f76b0ee2d8cac3f9bdc3d9f92a77d10001be02f6b74f3630dd7c286a46509d"
+        "source_hash": "225b263828f5fea26a9abe11d94e330a0c4e55acee708ace04dbeea3d780bdf6"
       }
     }
   }
