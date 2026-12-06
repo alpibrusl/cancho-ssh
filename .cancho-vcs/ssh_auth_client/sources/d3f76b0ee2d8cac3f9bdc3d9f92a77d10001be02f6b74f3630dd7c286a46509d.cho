@@ -1,0 +1,32 @@
+edition 7;
+module ssh_auth_client;
+import ssh_slot as slot;
+import ssh_wire as wire;
+
+// `ssh_auth_client` -- the user authentication protocol from the client's side (RFC 4252; `docs/client.md` section
+// 5). Slice 2 has its first step: the service request, the first packet under the new keys each way, so that the
+// exchange is seen to work end to end. The signed `publickey` request is slice 3's.
+
+// SERVICE_REQUEST for `ssh-userauth`, once the first exchange is over.
+pub fn send_service_request[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    var sent = 0;
+    region r {
+        let m = alloc_slice[r](32, byte_of(0));
+        var p = wire.put_byte(m, 0, wire.msg_service_request());
+        p = wire.put_string(m, p, "ssh-userauth");
+        sent = slot.queue_packet(ints, bytes, m[0..p]);
+    }
+    return sent;
+}
+
+// SERVICE_ACCEPT, the payload of `n` bytes at `at`: the service is the one asked for.
+pub fn on_service_accept[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    if ints[slot.i_phase()] != slot.phase_service() {
+        return wire.unexpected_message();
+    }
+    if wire.string_len(bytes[at..at + n], 1) != 12 || n != 17 || !wire.equal(bytes[at + 5..at + 17], "ssh-userauth") {
+        return wire.decode();
+    }
+    ints[slot.i_phase()] = slot.phase_auth();
+    return 0;
+}

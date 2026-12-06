@@ -1,0 +1,429 @@
+edition 7;
+module ssh_kex_client;
+import std.ed25519;
+import std.mlkem;
+import std.x25519;
+import ssh_cipher as cipher;
+import ssh_kex as kex;
+import ssh_sha256 as sha;
+import ssh_slot as slot;
+import ssh_wire as wire;
+
+// `ssh_kex_client` -- the key exchange from the client's side (RFC 4253 sections 7 and 8, RFC 8731, and the hybrid
+// as `ssh_kex` describes it; `docs/client.md` section 4). The server's `ssh_kex` read the other way round: this side's
+// order decides, it makes the share and judges the reply, and it writes with the letters A and C and reads with B and
+// D. It never guesses.
+//
+// Between the share and the reply this side keeps its X25519 secret (32 bytes) and, for the hybrid, ML-KEM's seed (64
+// bytes), in `bytes` (`slot.b_x25519_secret`, `slot.b_mlkem_seed`); its share is made again from them for the hash. The
+// reply is judged in this order: the host key blob, the share's length, X25519's secret not zero, ML-KEM, the hash,
+// the signature. Only then is the host asked about the key (`slot.want_host_key`), and only after its yes is NEWKEYS
+// sent.
+
+// The post-quantum setting (`docs/client.md` section 4, decided in section 12): the hybrid not offered, offered first
+// (the default), or the only exchange offered.
+pub fn pq_off() -> [] int {
+    return 0;
+}
+
+pub fn pq_offer() -> [] int {
+    return 1;
+}
+
+pub fn pq_require() -> [] int {
+    return 2;
+}
+
+fn kex_names(pq: int) -> [] &static [byte] {
+    if pq == pq_off() {
+        return "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com";
+    }
+    if pq == pq_require() {
+        return "mlkem768x25519-sha256,kex-strict-c-v00@openssh.com";
+    }
+    return "mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com";
+}
+
+fn cipher_names() -> [] &static [byte] {
+    return "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
+}
+
+// Never used: both ciphers carry their own tag. Listed because a server may refuse a list with nothing in common.
+fn mac_names() -> [] &static [byte] {
+    return "hmac-sha2-256,hmac-sha2-512";
+}
+
+// The exchange `which` this side lists first among the server's `names`: 2 the hybrid, 1 `curve25519-sha256` by either
+// name, 0 none. This side's order decides (RFC 4253 section 7.1).
+fn kex_chosen[&l](pq: int, names: &l [byte]) -> [] int {
+    if pq != pq_off() && wire.listed(names, "mlkem768x25519-sha256") {
+        return 2;
+    }
+    if pq == pq_require() {
+        return 0;
+    }
+    if wire.listed(names, "curve25519-sha256") || wire.listed(names, "curve25519-sha256@libssh.org") {
+        return 1;
+    }
+    return 0;
+}
+
+fn cipher_chosen[&l](names: &l [byte]) -> [] int {
+    if wire.listed(names, "chacha20-poly1305@openssh.com") {
+        return slot.cipher_chacha();
+    }
+    if wire.listed(names, "aes256-gcm@openssh.com") {
+        return slot.cipher_gcm();
+    }
+    return 0;
+}
+
+// This side's KEXINIT payload, for the cookie in `bytes`, into `out` (at least 512 bytes); answers its length. Built
+// again for the exchange hash rather than kept.
+fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, out: &!o [byte]) -> [] int {
+    var at = wire.put_byte(out, 0, wire.msg_kexinit());
+    at = wire.put_bytes(out, at, bytes[slot.b_cookie()..slot.b_cookie() + 16]);
+    at = wire.put_string(out, at, kex_names(pq));
+    at = wire.put_string(out, at, kex.host_key_name());
+    at = wire.put_string(out, at, cipher_names());
+    at = wire.put_string(out, at, cipher_names());
+    at = wire.put_string(out, at, mac_names());
+    at = wire.put_string(out, at, mac_names());
+    at = wire.put_string(out, at, "none");
+    at = wire.put_string(out, at, "none");
+    at = wire.put_string(out, at, "");
+    at = wire.put_string(out, at, "");
+    at = wire.put_byte(out, at, 0);
+    return wire.put_u32(out, at, 0);
+}
+
+// Draws a cookie and queues this side's KEXINIT.
+pub fn send_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    var sent = 0;
+    cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_cookie()..slot.b_cookie() + 16]);
+    region r {
+        let mine = alloc_slice[r](512, byte_of(0));
+        let n = our_kexinit(bytes, ints[slot.i_pq()], mine);
+        sent = slot.queue_packet(ints, bytes, mine[0..n]);
+    }
+    if sent < 0 {
+        return sent;
+    }
+    slot.set_flag(ints, slot.f_kexinit_sent());
+    return 0;
+}
+
+// This side's share, made from the secrets kept: an encapsulation key and then the X25519 key for the hybrid, the
+// X25519 key alone otherwise. `share` is `share_len` bytes.
+fn share_len(hybrid: bool) -> [] int {
+    if hybrid {
+        return mlkem.ek_len() + 32;
+    }
+    return 32;
+}
+
+fn make_share[&b, &s](bytes: &b [byte], hybrid: bool, share: &!s [byte]) -> [] int {
+    let n = share_len(hybrid);
+    x25519.public_key(bytes[slot.b_x25519_secret()..slot.b_x25519_secret() + 32], share[n - 32..n]);
+    if hybrid {
+        region r {
+            let work = alloc_slice[r](mlkem.work_len(), 0);
+            mlkem.public_key(bytes[slot.b_mlkem_seed()..slot.b_mlkem_seed() + 64], share[0..mlkem.ek_len()], work);
+        }
+    }
+    return 0;
+}
+
+// The server's KEXINIT, the payload of `n` bytes at `at`: agrees the algorithms or refuses, answers with this side's
+// KEXINIT if it has not sent one (a re-key the server started), begins the exchange hash, and sends the share.
+pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    let first = ints[slot.i_phase()] == slot.phase_kex() && ints[slot.i_kex()] == slot.kex_wait_init();
+    let again = ints[slot.i_phase()] > slot.phase_kex() && ints[slot.i_kex()] == slot.kex_idle();
+    if !first && !again {
+        return wire.unexpected_message();
+    }
+    let pq = ints[slot.i_pq()];
+    var agreed = true;
+    var strict = false;
+    var guess_right = true;
+    var which = 0;
+    var p = 17;
+    var list = 0;
+    var whole = n >= 17;
+    while list < 10 && whole {
+        let l = wire.string_len(bytes[at..at + n], p);
+        if l < 0 {
+            whole = false;
+        } else {
+            let names = bytes[at + p + 4..at + p + 4 + l];
+            if list == 0 {
+                which = kex_chosen(pq, names);
+                if which == 0 {
+                    agreed = false;
+                }
+                strict = wire.listed(names, "kex-strict-s-v00@openssh.com");
+                // The server's guess is right when its first name is the exchange agreed (RFC 4253 section 7.1).
+                if which == 2 && !wire.equal(wire.first_name(names), "mlkem768x25519-sha256") {
+                    guess_right = false;
+                }
+                if which == 1 && !wire.equal(wire.first_name(names), "curve25519-sha256") && !wire.equal(wire.first_name(names), "curve25519-sha256@libssh.org") {
+                    guess_right = false;
+                }
+            }
+            if list == 1 {
+                if !wire.listed(names, kex.host_key_name()) {
+                    agreed = false;
+                }
+                if !wire.equal(wire.first_name(names), kex.host_key_name()) {
+                    guess_right = false;
+                }
+            }
+            if list == 2 {
+                // Client to server: what this side writes.
+                ints[slot.i_next_write_cipher()] = cipher_chosen(names);
+                if ints[slot.i_next_write_cipher()] == 0 {
+                    agreed = false;
+                }
+            }
+            if list == 3 {
+                ints[slot.i_next_read_cipher()] = cipher_chosen(names);
+                if ints[slot.i_next_read_cipher()] == 0 {
+                    agreed = false;
+                }
+            }
+            if list == 6 || list == 7 {
+                if !wire.listed(names, "none") {
+                    agreed = false;
+                }
+            }
+            p = p + 4 + l;
+            list = list + 1;
+        }
+    }
+    if !whole || p + 5 != n {
+        return wire.decode();
+    }
+    let guessed = int_of(bytes[at + p]) != 0;
+    if !agreed {
+        return wire.no_common_algorithm();
+    }
+    if first && strict {
+        // Strict key exchange: the server's KEXINIT is the first packet it sent.
+        if ints[slot.i_packet_seq()] != 0 {
+            return wire.strict_kex();
+        }
+        slot.set_flag(ints, slot.f_strict());
+    }
+    if guessed && !guess_right {
+        slot.set_flag(ints, slot.f_skip_guess());
+    }
+    let hybrid = which == 2;
+    if hybrid {
+        slot.set_flag(ints, slot.f_hybrid());
+    } else {
+        slot.clear_flag(ints, slot.f_hybrid());
+    }
+    if !slot.has(ints, slot.f_kexinit_sent()) {
+        let sent = send_kexinit(ints, bytes);
+        if sent < 0 {
+            return sent;
+        }
+    }
+    let st = ints[slot.i_sha()..slot.i_sha() + sha.state_len()];
+    sha.init(st);
+    kex.hash_string(st, kex.identification());
+    kex.hash_string(st, bytes[slot.b_vc()..slot.b_vc() + ints[slot.i_vc_len()]]);
+    var sent = 0;
+    region r {
+        let mine = alloc_slice[r](512, byte_of(0));
+        let m = our_kexinit(bytes, pq, mine);
+        kex.hash_string(st, mine[0..m]);
+        kex.hash_string(st, bytes[at..at + n]);
+        // The share: X25519's secret, and ML-KEM's seed for the hybrid, from the generator.
+        cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_x25519_secret()..slot.b_x25519_secret() + 32]);
+        if hybrid {
+            cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_mlkem_seed()..slot.b_mlkem_seed() + 32]);
+            cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_mlkem_seed() + 32..slot.b_mlkem_seed() + 64]);
+        }
+        let s = share_len(hybrid);
+        let init = alloc_slice[r](5 + s, byte_of(0));
+        var q = wire.put_byte(init, 0, wire.msg_kex_ecdh_init());
+        q = wire.put_u32(init, q, s);
+        make_share(bytes, hybrid, init[5..5 + s]);
+        sent = slot.queue_packet(ints, bytes, init);
+    }
+    if sent < 0 {
+        return sent;
+    }
+    ints[slot.i_kex()] = slot.kex_wait_ecdh();
+    return 0;
+}
+
+// Forgets the secrets of an exchange: X25519's, ML-KEM's seed, and the hash in progress.
+pub fn forget_secrets[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    slot.zero(bytes, slot.b_x25519_secret(), 96);
+    sha.forget(ints[slot.i_sha()..slot.i_sha() + sha.state_len()]);
+    return 0;
+}
+
+// The shared secret of the hybrid into `k`, which holds X25519's: SHA-256 of ML-KEM's secret, decapsulated from the
+// ciphertext `ct` with the seed kept, and then `k`. ML-KEM answers any ciphertext of the right length; one nobody
+// made is found at the signature.
+fn decapsulate[&b, &c, &k, &st](bytes: &b [byte], ct: &c [byte], k: &!k [byte], st: &!st [int]) -> [] int {
+    var result = 0;
+    region r {
+        let kem = alloc_slice[r](mlkem.secret_len(), byte_of(0));
+        let work = alloc_slice[r](mlkem.work_len(), 0);
+        if mlkem.decapsulate(bytes[slot.b_mlkem_seed()..slot.b_mlkem_seed() + 64], ct, kem, work) != mlkem.ok() {
+            result = wire.bad_key_share();
+        } else {
+            sha.init(st);
+            sha.update(st, kem);
+            sha.update(st, k);
+            sha.final(st, k);
+            sha.forget(st);
+        }
+        slot.zero(kem, 0, len(kem));
+    }
+    return result;
+}
+
+// The server's reply (`SSH_MSG_KEX_ECDH_REPLY`, the hybrid's under the same number), the payload of `n` bytes at
+// `at`: judged in the order of `docs/client.md` section 4, then the keys made ready for NEWKEYS. Answers 0 when the
+// host is to be asked about the key (the first exchange), 1 when the exchange may go on without asking (a re-key by
+// the same key), or a refusal.
+pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    if ints[slot.i_kex()] != slot.kex_wait_ecdh() {
+        return wire.unexpected_message();
+    }
+    let hybrid = slot.has(ints, slot.f_hybrid());
+    var theirs = 32;
+    if hybrid {
+        theirs = mlkem.ct_len() + 32;
+    }
+    let ours = share_len(hybrid);
+    let m = bytes[at..at + n];
+    // The host key blob: exactly `ssh-ed25519` and 32 bytes.
+    if wire.string_len(m, 1) != 51 {
+        return wire.decode();
+    }
+    let blob = m[5..56];
+    if wire.string_len(blob, 0) != 11 || !wire.equal(blob[4..15], kex.host_key_name()) || wire.string_len(blob, 15) != 32 {
+        return wire.decode();
+    }
+    // The server's share.
+    let qs = wire.string_len(m, 56);
+    if qs < 0 {
+        return wire.decode();
+    }
+    if qs != theirs {
+        return wire.bad_key_share();
+    }
+    let sig_at = 60 + theirs;
+    // The signature blob: exactly `ssh-ed25519` and 64 bytes, and nothing after it.
+    if wire.string_len(m, sig_at) != 83 || n != sig_at + 4 + 83 {
+        return wire.decode();
+    }
+    let sblob = m[sig_at + 4..sig_at + 87];
+    if wire.string_len(sblob, 0) != 11 || !wire.equal(sblob[4..15], kex.host_key_name()) || wire.string_len(sblob, 15) != 64 {
+        return wire.decode();
+    }
+    let host = blob[19..51];
+    let their_share = m[60..60 + theirs];
+    var result = 0;
+    region r {
+        let k = alloc_slice[r](32, byte_of(0));
+        let h = alloc_slice[r](32, byte_of(0));
+        let mine = alloc_slice[r](ours, byte_of(0));
+        let work = alloc_slice[r](sha.state_len(), 0);
+        if x25519.scalarmult(bytes[slot.b_x25519_secret()..slot.b_x25519_secret() + 32], their_share[theirs - 32..theirs], k) != 0 {
+            result = wire.bad_key_share();
+        }
+        if result == 0 && hybrid {
+            result = decapsulate(bytes, their_share[0..mlkem.ct_len()], k, work);
+        }
+        if result == 0 {
+            make_share(bytes, hybrid, mine);
+            let st = ints[slot.i_sha()..slot.i_sha() + sha.state_len()];
+            kex.hash_string(st, blob);
+            kex.hash_string(st, mine);
+            kex.hash_string(st, their_share);
+            kex.hash_secret(st, k, hybrid);
+            sha.final(st, h);
+            if ed25519.verify(host, h, sblob[19..83]) != 1 {
+                result = wire.bad_host_signature();
+            }
+        }
+        if result == 0 && slot.has(ints, slot.f_first_kex_done()) {
+            // A re-key: the server's key is the one the host said yes to.
+            if !wire.equal(host, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]) {
+                result = wire.host_key_refused();
+            } else {
+                result = 1;
+            }
+        }
+        if result >= 0 {
+            copy_into(bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32], host);
+            if !slot.has(ints, slot.f_first_kex_done()) {
+                copy_into(bytes[slot.b_session_id()..slot.b_session_id() + 32], h);
+            }
+            kex.next_key(work, k, hybrid, h, bytes, 'A', 'C', ints[slot.i_next_write_cipher()], slot.b_next_write());
+            kex.next_key(work, k, hybrid, h, bytes, 'B', 'D', ints[slot.i_next_read_cipher()], slot.b_next_read());
+        }
+        sha.forget(work);
+        slot.zero(k, 0, 32);
+        slot.zero(h, 0, 32);
+    }
+    forget_secrets(ints, bytes);
+    if result < 0 {
+        return result;
+    }
+    ints[slot.i_kex()] = slot.kex_wait_newkeys();
+    return result;
+}
+
+// This side's NEWKEYS, once the host said yes (or a re-key by the same key): what this side sends after it is under
+// the new key.
+pub fn send_newkeys[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    var sent = 0;
+    region r {
+        let m = alloc_slice[r](1, byte_of(wire.msg_newkeys()));
+        sent = slot.queue_packet(ints, bytes, m);
+    }
+    if sent < 0 {
+        return sent;
+    }
+    ints[slot.i_write_cipher()] = ints[slot.i_next_write_cipher()];
+    kex.install(ints, bytes, slot.b_next_write(), slot.b_write_key(), ints[slot.i_write_cipher()], slot.i_write_gcm());
+    slot.set_flag(ints, slot.f_write_protected());
+    if slot.has(ints, slot.f_strict()) {
+        ints[slot.i_write_seq()] = 0;
+    }
+    slot.set_flag(ints, slot.f_newkeys_sent());
+    return 0;
+}
+
+// The server's NEWKEYS: what it sends from here is under the new key. It is read only after this side sent its own.
+pub fn on_newkeys[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int {
+    if ints[slot.i_kex()] != slot.kex_wait_newkeys() || !slot.has(ints, slot.f_newkeys_sent()) {
+        return wire.unexpected_message();
+    }
+    if n != 1 {
+        return wire.decode();
+    }
+    ints[slot.i_read_cipher()] = ints[slot.i_next_read_cipher()];
+    kex.install(ints, bytes, slot.b_next_read(), slot.b_read_key(), ints[slot.i_read_cipher()], slot.i_read_gcm());
+    slot.set_flag(ints, slot.f_read_protected());
+    if slot.has(ints, slot.f_strict()) {
+        ints[slot.i_read_seq()] = 0;
+    }
+    slot.set_flag(ints, slot.f_first_kex_done());
+    slot.clear_flag(ints, slot.f_kexinit_sent());
+    slot.clear_flag(ints, slot.f_newkeys_sent());
+    ints[slot.i_kex()] = slot.kex_idle();
+    ints[slot.i_since_kex()] = 0;
+    if ints[slot.i_phase()] == slot.phase_kex() {
+        ints[slot.i_phase()] = slot.phase_service();
+    }
+    return 0;
+}

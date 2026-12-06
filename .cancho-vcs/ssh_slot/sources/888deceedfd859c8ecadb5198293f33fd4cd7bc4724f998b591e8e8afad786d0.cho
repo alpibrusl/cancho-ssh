@@ -277,6 +277,11 @@ pub fn want_nothing() -> [] int {
     return 3;
 }
 
+// The client's: is the server's host key one the host meant to reach? (`docs/client.md` section 2)
+pub fn want_host_key() -> [] int {
+    return 4;
+}
+
 pub fn f_read_protected() -> [] int {
     return 1;
 }
@@ -325,6 +330,11 @@ pub fn f_channel_open() -> [] int {
 // The key exchange agreed is the hybrid, `mlkem768x25519-sha256`; clear, it is `curve25519-sha256`.
 pub fn f_hybrid() -> [] int {
     return 2048;
+}
+
+// The client sent its NEWKEYS: the server's may be read.
+pub fn f_newkeys_sent() -> [] int {
+    return 4096;
 }
 
 pub fn has[&i](ints: &i [int], flag: int) -> [] bool {
