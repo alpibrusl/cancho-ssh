@@ -131,7 +131,11 @@ def run_paramiko(port, key, kex, ciphers, authorized, banner):
             return True
 
     def run_command(channel, command):
-        child = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # The command's input goes through a buffer of 128 KiB, written only when full or at the end (Python 3.14's
+        # default, named so every Python does it): a client that waits to read before it has written all it may
+        # waits for ever (`docs/client.md` section 11).
+        child = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 bufsize=131072)
 
         def feed():
             while True:

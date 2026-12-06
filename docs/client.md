@@ -314,7 +314,7 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 **Slice 3, as built** **[measured]**, with the compiler of `cancho.toml`'s pin:
 
 - `src/auth_client.cho` (117 lines: the signed request at once, failure, success, the banner), `src/channel_client.cho`
-  (262: the channel, `exec`, data, the exit status, the end), `src/client.cho` at 634, and `examples/ssh` (448), which
+  (262: the channel, `exec`, data, the exit status, the end), `src/client.cho` at 634, and `examples/ssh` (500), which
   now runs a command: its output to standard output, its errors to standard error, its status as the exit status, and
   255 for anything of its own, as OpenSSH's `ssh`. `--input FILE` is the command's input (1 MiB at most), else none,
   as `ssh -n`; with no command it logs in and disconnects.
@@ -347,6 +347,14 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
   `PROTOCOL`, "This behaviour persists for the duration of the connection") **[read]**. `minisshd.py` reset them only
   at the first, so its re-keys under ChaCha20-Poly1305 failed at the client with `ssh-packet-too-large`; under AES-GCM,
   which does not use the number, they passed. Corrected there.
+- **The example waited to read while it could still write, and a server that holds input found it.** Its loop wrote
+  one piece of the input, then read the socket, blocking, and counted on the echo to wake it. paramiko's server writes
+  the command's input through a buffer that goes to the pipe only when full, and the buffer is 128 KiB from Python 3.14
+  (8 KiB before): with less than that sent, `cat` had nothing, so nothing came back, and the 700 KB case waited out its
+  two minutes in CI's container, every run, while it passed here under 3.13. The loop is now `examples/sshd`'s: the
+  socket non-blocking, everything the package and the socket take done first, and a poller waited on (readable, and
+  writable when the socket refused bytes) only when nothing moved. `pyserver.py` names the 128 KiB buffer, so every
+  Python holds the input that way; the old loop then hangs under 3.13 too **[measured]**.
 - `tests/recorded.cho` was made again (`scripts/record.py`): four connections, each a login and `echo hello`, one with
   a banner, with the user key and entropy fixed; replayed byte for byte, with `hello` on the output, status 0 and a
   clean end. **The client says its largest packet in `CHANNEL_OPEN`**, from its buffer's size, so the recordings are

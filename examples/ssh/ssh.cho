@@ -117,8 +117,11 @@ fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
 
 // One connection, from the first byte to the last: answers why it ended (a refusal, `ssh.refusal_tag`), 0 if it ended
 // the ordinary way, or 1 if the socket ended first. `ints` and `bytes` were started (`ssh.start`), and the command
-// given; `input` is what to send it, then EOF.
-fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool) -> [io_write, err_write, conn_read, conn_write] int {
+// given; `input` is what to send it, then EOF. The socket is non-blocking and the loop waits on a poller only when
+// nothing moved: it never waits to read while it could still write (input the server's window takes, or packets
+// the socket takes), so a server that keeps the input until it has more (a buffered pipe) is not waited on for
+// ever (`docs/client.md` section 11).
+fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool) -> [io_write, err_write, conn_read, conn_write, poll] int {
     var going = true;
     var exchanged = false;
     var socket_ended = false;
@@ -127,108 +130,156 @@ fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [in
     // What was read from the socket and not yet taken: `inq[from..to]`.
     var from = 0;
     var to = 0;
-    region r {
-        let line = alloc_slice[r](96, byte_of(0));
-        while going {
-            if has_command && !eof {
-                if written < len(input) {
-                    let took = ssh.write(ints, bytes, input[written..len(input)]);
-                    if took > 0 {
-                        written = written + took;
-                    }
-                }
-                if written == len(input) {
-                    ssh.send_eof(ints, bytes);
-                    eof = true;
-                }
-            }
-            var flushing = true;
-            while flushing {
-                let out = ssh.pending(ints, bytes);
-                if len(out) == 0 {
-                    flushing = false;
-                } else {
-                    match conn_write(conn, out) {
-                        Sent::Wrote(w) => {
-                            ssh.sent(ints, bytes, w);
+    match poller_new() {
+        Polling::Failed(e) => {
+            io.error_all(io, "ssh: no poller\n");
+            return 1;
+        }
+        Polling::Ok(pl) => {
+            var poll = pl;
+            borrow mut poll as &!pw in {
+                poller_add_conn(pw, conn, 1, 1);
+                var watching = 1;
+                region r {
+                    let line = alloc_slice[r](96, byte_of(0));
+                    let events = alloc_slice[r](8, 0);
+                    while going {
+                        var moved = false;
+                        var blocked = false;
+                        if has_command && !eof {
+                            if written < len(input) {
+                                let took = ssh.write(ints, bytes, input[written..len(input)]);
+                                if took > 0 {
+                                    written = written + took;
+                                    moved = true;
+                                }
+                            }
+                            if written == len(input) {
+                                ssh.send_eof(ints, bytes);
+                                eof = true;
+                                moved = true;
+                            }
                         }
-                        Sent::Again => {
+                        var flushing = true;
+                        while flushing {
+                            let out = ssh.pending(ints, bytes);
+                            if len(out) == 0 {
+                                flushing = false;
+                            } else {
+                                match conn_write(conn, out) {
+                                    Sent::Wrote(w) => {
+                                        ssh.sent(ints, bytes, w);
+                                        moved = true;
+                                    }
+                                    Sent::Again => {
+                                        blocked = true;
+                                        flushing = false;
+                                    }
+                                    Sent::Failed(e) => {
+                                        flushing = false;
+                                        going = false;
+                                        socket_ended = true;
+                                    }
+                                }
+                            }
                         }
-                        Sent::Failed(e) => {
-                            flushing = false;
-                            going = false;
-                            socket_ended = true;
+                        let want = ssh.wants(ints);
+                        if ssh.exchanged(ints) && !exchanged {
+                            exchanged = true;
+                            io.error_all(io, "ssh: exchanged ");
+                            if ssh.group(ints) == 2 {
+                                io.error_all(io, "mlkem768x25519-sha256\n");
+                            } else {
+                                io.error_all(io, "curve25519-sha256\n");
+                            }
+                        }
+                        if !going {
+                        } else if want == ssh.want_nothing() {
+                            // DISCONNECT, or the end: what is left to send goes first, while the socket takes it.
+                            if len(ssh.pending(ints, bytes)) == 0 {
+                                going = false;
+                            }
+                        } else if want == ssh.want_host_key() {
+                            let key = ssh.host_key(ints, bytes);
+                            io.error_all(io, "ssh: host key ");
+                            io.error_all(io, line[0..keys.line_of(key, line)]);
+                            io.error_all(io, "\n");
+                            let accept = listed(list, count, key);
+                            if !accept {
+                                io.error_all(io, "ssh: this key is not in the known hosts file under this server's name\n");
+                            }
+                            ssh.host_decide(ints, bytes, accept);
+                            moved = true;
+                        } else if want == ssh.want_data() {
+                            let data = ssh.received(ints, bytes);
+                            let stream = ssh.stream(ints);
+                            if stream == ssh.stream_output() {
+                                io.write_all(io, data);
+                            } else if stream == ssh.stream_errors() {
+                                io.error_all(io, data);
+                            } else {
+                                show_banner(io, data);
+                            }
+                            ssh.consume(ints, bytes, len(data));
+                            moved = true;
+                        } else if !has_command && ssh.authenticated(ints) {
+                            io.error_all(io, "ssh: logged in\n");
+                            ssh.disconnect(ints, bytes);
+                            moved = true;
+                        } else if from < to {
+                            let took = ssh.feed(ints, bytes, inq[from..to]);
+                            if took > 0 {
+                                from = from + took;
+                                moved = true;
+                            } else if took < 0 {
+                                // The connection ended (a refusal, or the server's CLOSE): what is left of the input is
+                                // not read, and what the end queued (CLOSE, DISCONNECT) is sent next.
+                                from = to;
+                                moved = true;
+                            } else if took == 0 && ssh.wants(ints) == ssh.want_input() && len(ssh.pending(ints, bytes)) == 0 {
+                                // Nothing taken, nothing to send, nothing asked: a packet larger than the buffer. Not
+                                // reached: `next_packet` refuses a packet longer than the buffer as soon as its length is read.
+                                going = false;
+                            }
+                            if from == to {
+                                from = 0;
+                                to = 0;
+                            }
+                        }
+                        if going && !moved {
+                            // Nothing moved: wait for the socket to have bytes, or to take them when some wait.
+                            var watch = 1;
+                            if blocked {
+                                watch = 3;
+                            }
+                            if watch != watching {
+                                poller_modify(pw, conn, 1, watch);
+                                watching = watch;
+                            }
+                            poller_wait(pw, events, 1000);
+                            if from == to && ssh.wants(ints) != ssh.want_nothing() {
+                                match conn_read(conn, inq) {
+                                    Received::Data(got) => {
+                                        from = 0;
+                                        to = got;
+                                    }
+                                    Received::End => {
+                                        going = false;
+                                        socket_ended = true;
+                                    }
+                                    Received::Again => {
+                                    }
+                                    Received::Failed(e) => {
+                                        going = false;
+                                        socket_ended = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            let want = ssh.wants(ints);
-            if ssh.exchanged(ints) && !exchanged {
-                exchanged = true;
-                io.error_all(io, "ssh: exchanged ");
-                if ssh.group(ints) == 2 {
-                    io.error_all(io, "mlkem768x25519-sha256\n");
-                } else {
-                    io.error_all(io, "curve25519-sha256\n");
-                }
-            }
-            if !going || want == ssh.want_nothing() {
-                going = false;
-            } else if want == ssh.want_host_key() {
-                let key = ssh.host_key(ints, bytes);
-                io.error_all(io, "ssh: host key ");
-                io.error_all(io, line[0..keys.line_of(key, line)]);
-                io.error_all(io, "\n");
-                let accept = listed(list, count, key);
-                if !accept {
-                    io.error_all(io, "ssh: this key is not in the known hosts file under this server's name\n");
-                }
-                ssh.host_decide(ints, bytes, accept);
-            } else if want == ssh.want_data() {
-                let data = ssh.received(ints, bytes);
-                let stream = ssh.stream(ints);
-                if stream == ssh.stream_output() {
-                    io.write_all(io, data);
-                } else if stream == ssh.stream_errors() {
-                    io.error_all(io, data);
-                } else {
-                    show_banner(io, data);
-                }
-                ssh.consume(ints, bytes, len(data));
-            } else if !has_command && ssh.authenticated(ints) {
-                io.error_all(io, "ssh: logged in\n");
-                ssh.disconnect(ints, bytes);
-            } else if from < to {
-                let took = ssh.feed(ints, bytes, inq[from..to]);
-                if took > 0 {
-                    from = from + took;
-                } else if took == 0 && ssh.wants(ints) == ssh.want_input() && len(ssh.pending(ints, bytes)) == 0 {
-                    // Nothing taken, nothing to send, nothing asked: a packet larger than the buffer. Not reached:
-                    // `next_packet` refuses a packet longer than the buffer as soon as its length is read.
-                    going = false;
-                }
-                if from == to {
-                    from = 0;
-                    to = 0;
-                }
-            } else {
-                match conn_read(conn, inq) {
-                    Received::Data(got) => {
-                        from = 0;
-                        to = got;
-                    }
-                    Received::End => {
-                        going = false;
-                        socket_ended = true;
-                    }
-                    Received::Again => {
-                    }
-                    Received::Failed(e) => {
-                        going = false;
-                        socket_ended = true;
-                    }
-                }
-            }
+            poller_close(poll);
         }
     }
     if ssh.failure(ints) != 0 && !ssh.ended_cleanly(ssh.failure(ints)) {
@@ -240,7 +291,7 @@ fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [in
     return 0;
 }
 
-fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write] int {
+fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write, poll] int {
     var status = 255;
     match tcp_connect(net, address, port) {
         Dialed::Ok(c) => {
@@ -252,6 +303,7 @@ fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d](io: &!i Io, net: &n Net(""),
                 borrow mut bytesb as &!bw in {
                     borrow mut inqb as &!qw in {
                         borrow mut conn as &!ch in {
+                            conn_nonblocking(ch);
                             var ended = ssh.start(contents(iw), contents(bw), seed, public, user, entropy, pq);
                             if ended == 0 && len(command) > 0 {
                                 ended = ssh.command(contents(iw), contents(bw), command);
