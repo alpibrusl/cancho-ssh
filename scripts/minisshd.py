@@ -1,9 +1,11 @@
 """A small SSH server that can lie: the tool of `scripts/client_hostile.py` (`docs/client.md` section 8).
 
 It speaks what `ssh_client` speaks (curve25519-sha256 or mlkem768x25519-sha256, ssh-ed25519, chacha20-poly1305@openssh.com
-or aes256-gcm@openssh.com) with Python's `cryptography`, as far as the service request, and every step can be done
-wrongly on purpose: a signature over the wrong hash or by the wrong key, a share of the wrong length, a packet with a
-changed bit. It is written from the RFCs, draft-ietf-sshm-mlkem-hybrid-kex and OpenSSH's PROTOCOL files, with the
+or aes256-gcm@openssh.com) with Python's `cryptography`: the key exchange, a re-key it starts itself, the login (whose
+signature it checks, RFC 4252 section 7), one session channel with `exec`, and the end. Every step can be done wrongly
+on purpose: a signature over the wrong hash or by the wrong key, a share of the wrong length, a packet with a changed
+bit, a login answered out of turn, a channel message before the channel is open, an exit status twice. The command is
+not run: the input is sent back, then `ran <command>` on the output and `err` on the errors, and the status is 3. It is written from the RFCs, draft-ietf-sshm-mlkem-hybrid-kex and OpenSSH's PROTOCOL files, with the
 packet code of `minissh.py` (the lying client, also not this package's code); `ssh_kex` is not read.
 
     server = Liar(lies={"sig_byte"})       # one connection, in a thread
@@ -16,7 +18,8 @@ import struct
 import threading
 
 from cryptography.hazmat.primitives.asymmetric import mlkem
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 from minissh import CHACHA, GCM, HYBRID, RAW, Closed, GcmKey, Reader, chacha, mpint, string, u32
@@ -29,8 +32,9 @@ class Liar:
     """One connection, served in a thread, telling the lies named in `lies`."""
 
     def __init__(self, lies=(), kex=HYBRID + "," + CURVE, ciphers=CHACHA + "," + GCM, host_keys="ssh-ed25519",
-                 strict=True, lines=0):
+                 strict=True, lines=0, banner=None):
         self.lies = set(lies)
+        self.banner = banner
         self.kex_names = kex
         self.cipher_names = ciphers
         self.host_key_names = host_keys
@@ -118,8 +122,8 @@ class Liar:
 
     # ---- the server, with its lies ----
 
-    def kexinit(self):
-        names = self.kex_names + (",kex-strict-s-v00@openssh.com" if self.strict_offered else "")
+    def kexinit(self, first=True):
+        names = self.kex_names + (",kex-strict-s-v00@openssh.com" if self.strict_offered and first else "")
         lists = [names, self.host_key_names, self.cipher_names, self.cipher_names, "hmac-sha2-256", "hmac-sha2-256",
                  "none", "none", "", ""]
         return bytes([20]) + os.urandom(16) + b"".join(string(l.encode()) for l in lists) + b"\0" + u32(0)
@@ -130,52 +134,45 @@ class Liar:
         self.buffer = b""
         self.send_seq = self.recv_seq = 0
         self.send_key = self.recv_key = None
+        self.session_id = None
         try:
             self.run()
-        except (Closed, ConnectionError, socket.timeout, AssertionError, OSError) as e:
+        except (Closed, ConnectionError, socket.timeout, AssertionError, OSError, InvalidSignature) as e:
             self.log.append("ended: %r" % (e,))
         self.sock.close()
 
-    def run(self):
-        lie = self.lies
-        for k in range(self.lines):
-            self.sock.sendall(b"a line before the identification %d\r\n" % k)
-        banner = b"SSH-2.0-minisshd"
-        self.sock.sendall(banner + b"\r\n")
-        line = b""
-        while not line.endswith(b"\n"):
-            line += self.need(1)
-        client_banner = line.rstrip(b"\r\n")
-        if "ignore_first" in lie:
-            self.send(bytes([2]) + string(b""))
-        mine = self.kexinit()
-        self.send(mine)
-        theirs = self.expect(20)
+    def negotiate(self, theirs):
+        """The exchange and the cipher agreed from the client's KEXINIT, the client's order deciding; None for none."""
         r = Reader(theirs)
         r.at = 17
         client_kex = r.string().decode().split(",")
-        strict = self.strict_offered and "kex-strict-c-v00@openssh.com" in client_kex
-        ours = self.kex_names.split(",")
-        chosen = [k for k in client_kex if k in ours]
+        if self.session_id is None:
+            # Strict key exchange is agreed at the first exchange, and holds for the connection.
+            self.strict = self.strict_offered and "kex-strict-c-v00@openssh.com" in client_kex
+        chosen = [k for k in client_kex if k in self.kex_names.split(",")]
         if not chosen:
             self.log.append("no exchange in common")
-            return
-        kex = chosen[0]
-        client_ciphers = r.string()
+            return None
+        r.string()
         client_ciphers = r.string().decode().split(",")
         common = [c for c in client_ciphers if c in self.cipher_names.split(",")]
         if not common:
             self.log.append("no cipher in common")
-            return
-        cipher = common[0]
-        if "ignore_in_kex" in lie:
+            return None
+        self.kex, self.cipher = chosen[0], common[0]
+        return True
+
+    def exchange(self, mine, theirs, first):
+        """The share, the reply and NEWKEYS both ways, with the lies that belong to them; `first` for the first exchange."""
+        lie = self.lies if first else set()
+        if first and "ignore_in_kex" in lie:
             self.send(bytes([2]) + string(b""))
-        if "newkeys_early" in lie:
+        if first and "newkeys_early" in lie:
             self.send(bytes([21]))
         init = Reader(self.expect(30))
         init.byte()
         share = init.string()
-        hybrid = kex == HYBRID
+        hybrid = self.kex == HYBRID
         secret = X25519PrivateKey.generate()
         x_public = secret.public_key().public_bytes(*RAW)
         if hybrid:
@@ -207,41 +204,101 @@ class Liar:
             host_blob = string(b"ssh-rsa") + string(b"\x01\x00\x01") + string(os.urandom(257))
         if "host_key_short" in lie:
             host_blob = b"\x00"
-        h = hashlib.sha256(string(client_banner) + string(banner) + string(theirs) + string(mine) + string(host_blob)
+        signer = self.key
+        if not first and "rekey_other_host" in self.lies:
+            signer = Ed25519PrivateKey.generate()
+            host_blob = string(b"ssh-ed25519") + string(signer.public_key().public_bytes(*RAW))
+        h = hashlib.sha256(string(self.client_banner) + string(self.banner_line) + string(theirs) + string(mine) + string(host_blob)
                            + string(share) + string(server_share) + k_encoded).digest()
         signed = h
         if "sig_other_hash" in lie:
             signed = hashlib.sha256(b"another exchange" + h).digest()
-        signer = Ed25519PrivateKey.generate() if "sig_other_key" in lie else self.key
+        if "sig_other_key" in lie:
+            signer = Ed25519PrivateKey.generate()
         sig = signer.sign(signed)
         if "sig_byte" in lie:
             sig = sig[:20] + bytes([sig[20] ^ 0x40]) + sig[21:]
         reply = bytes([31]) + string(host_blob) + string(server_share) + string(string(b"ssh-ed25519") + string(sig))
         self.send(reply)
         self.send(bytes([21]))
-        session_id = h
+        if self.session_id is None:
+            self.session_id = h
+        session_id = self.session_id
 
         def made(letter):
             k1 = hashlib.sha256(k_encoded + h + letter + session_id).digest()
             return k1 + hashlib.sha256(k_encoded + h + k1).digest()
 
         def key(iv_letter, key_letter):
-            if cipher == GCM:
+            if self.cipher == GCM:
                 return GcmKey(made(key_letter)[:32], made(iv_letter)[:12])
             return made(key_letter)
+        # Under strict key exchange the sequence numbers go back to 0 after every NEWKEYS, not only the first
+        # (OpenSSH's PROTOCOL, "This behaviour persists for the duration of the connection").
         self.send_key = key(b"B", b"D")
-        if strict and "no_seq_reset" not in lie:
+        if self.strict and "no_seq_reset" not in lie:
             self.send_seq = 0
         self.expect(21)
         self.recv_key = key(b"A", b"C")
-        if strict:
+        if self.strict:
             self.recv_seq = 0
+
+    def rekey(self):
+        """A key exchange this server starts, as any server may at any time after the first (RFC 4253 section 9)."""
+        mine = self.kexinit(first=False)
+        self.send(mine)
+        while True:
+            theirs = self.receive()
+            if theirs[0] == 20:
+                break
+            # What the client sent before it read this KEXINIT: kept, as the session's.
+            self.early.append(theirs)
+        if not self.negotiate(theirs):
+            return
+        self.exchange(mine, theirs, False)
+        self.log.append("re-keyed")
+
+    def answer(self):
+        """The number of the client's answer to a request: the next message that is not data, EOF or a window, which
+        are kept for the session."""
+        while True:
+            p = self.receive()
+            if p[0] not in (93, 94, 96):
+                return p[0]
+            self.early.append(p)
+
+    def next_message(self):
+        if self.early:
+            return self.early.pop(0)
+        return self.receive()
+
+    def run(self):
+        lie = self.lies
+        self.early = []
+        for k in range(self.lines):
+            self.sock.sendall(b"a line before the identification %d\r\n" % k)
+        self.banner_line = b"SSH-2.0-minisshd"
+        self.sock.sendall(self.banner_line + b"\r\n")
+        line = b""
+        while not line.endswith(b"\n"):
+            line += self.need(1)
+        self.client_banner = line.rstrip(b"\r\n")
+        if "ignore_first" in lie:
+            self.send(bytes([2]) + string(b""))
+        mine = self.kexinit()
+        self.send(mine)
+        theirs = self.expect(20)
+        if not self.negotiate(theirs):
+            return
+        self.exchange(mine, theirs, True)
         service = Reader(self.expect(5))
         service.byte()
         assert service.string() == b"ssh-userauth"
         if "replay" in lie:
             sent = self.send(bytes([2]) + string(b"once"))
             self.sock.sendall(sent)
+        if "success_early" in lie:
+            self.send(bytes([52]))
         accept = bytes([6]) + string(b"ssh-userauth")
         if "bit_after_keys" in lie:
             wire = bytearray(self.seal(accept))
@@ -251,9 +308,118 @@ class Liar:
         else:
             self.send(accept)
         self.log.append("accepted")
-        # What the client says next: a DISCONNECT when it is done.
+        self.login()
+
+    def login(self):
+        lie = self.lies
+        request = self.expect(50)
+        r = Reader(request)
+        r.byte()
+        user, service, method = r.string(), r.string(), r.string()
+        signed = r.byte()
+        algorithm, blob = r.string(), r.string()
+        before = r.at
+        sig_blob = r.string()
+        assert r.at == len(request), "bytes after the signature"
+        assert (service, method, signed, algorithm) == (b"ssh-connection", b"publickey", 1, b"ssh-ed25519")
+        b = Reader(blob)
+        assert b.string() == b"ssh-ed25519"
+        public = b.string()
+        s = Reader(sig_blob)
+        assert s.string() == b"ssh-ed25519"
+        signature = s.string()
+        Ed25519PublicKey.from_public_bytes(public).verify(signature, string(self.session_id) + request[:before])
+        self.log.append("signed right by the user's key, as %s" % user.decode())
+        self.user_public = public
+        if "kexinit_in_login" in lie:
+            self.rekey()
+        if self.banner is not None:
+            self.send(bytes([53]) + string(self.banner) + string(b""))
+        if "pk_ok" in lie:
+            self.send(bytes([60]) + string(b"ssh-ed25519") + string(blob))
+        if "auth_failure" in lie:
+            self.send(bytes([51]) + string(b"publickey") + b"\0")
+        if "auth_partial" in lie:
+            self.send(bytes([51]) + string(b"publickey") + b"\1")
+        if "data_before_open" in lie:
+            self.send(bytes([52]))
+            self.send(bytes([94]) + u32(0) + string(b"early"))
+        self.send(bytes([52]))
+        if "banner_after_success" in lie:
+            self.send(bytes([53]) + string(b"too late") + string(b""))
+        self.log.append("logged in")
+        self.session()
+
+    def session(self):
+        lie = self.lies
+        opened = Reader(self.expect(90))
+        opened.byte()
+        assert opened.string() == b"session"
+        chan, window, most = opened.u32(), opened.u32(), opened.u32()
+        assert chan == 0 and window > 0 and most > 0
+        if "open_failure" in lie:
+            self.send(bytes([92]) + u32(chan) + u32(1) + string(b"no") + string(b""))
+        if "global_request" in lie:
+            self.send(bytes([80]) + string(b"keepalive@openssh.com") + b"\1")
+            self.log.append("global request: client answered %d" % self.answer())
+        recipient = chan + 1 if "confirm_other_channel" in lie else chan
+        self.send(bytes([91]) + u32(recipient) + u32(5) + u32(0x200000) + u32(32768))
+        if "confirm_twice" in lie:
+            self.send(bytes([91]) + u32(recipient) + u32(5) + u32(0x200000) + u32(32768))
+        request = Reader(self.expect(98))
+        request.byte()
+        assert request.u32() == 5
+        assert request.string() == b"exec" and request.byte() == 1
+        command = request.string()
+        self.log.append("exec %r" % command)
+        if "exec_failure" in lie:
+            self.send(bytes([100]) + u32(chan))
+        self.send(bytes([99]) + u32(chan))
+        if "kexinit_in_data" in lie:
+            self.send(bytes([94]) + u32(chan) + string(b"before "))
+            self.rekey()
+            self.send(bytes([94]) + u32(chan) + string(b"after\n"))
+        if "channel_request" in lie:
+            self.send(bytes([98]) + u32(chan) + string(b"keepalive@openssh.com") + b"\1")
+            self.log.append("channel request: client answered %d" % self.answer())
+        if "debug_in_session" in lie:
+            self.send(bytes([4]) + b"\1" + string(b"a debug message") + string(b""))
+            self.send(bytes([2]) + string(b"ignored"))
+        # The input, until the client's EOF.
+        given = b""
         while True:
-            p = self.receive()
+            p = self.next_message()
+            if p[0] == 94:
+                d = Reader(p)
+                d.byte()
+                d.u32()
+                given += d.string()
+            elif p[0] == 96:
+                break
+            elif p[0] != 93:
+                raise AssertionError("expected data or EOF, got %d" % p[0])
+        self.log.append("input %d bytes, then EOF" % len(given))
+        target = 7 if "other_channel" in lie else chan
+        for k in range(0, len(given), 30000):
+            self.send(bytes([94]) + u32(target) + string(given[k:k + 30000]))
+        self.send(bytes([94]) + u32(target) + string(b"ran " + command + b"\n"))
+        self.send(bytes([95]) + u32(chan) + u32(1) + string(b"err\n"))
+        if "extended_other" in lie:
+            self.send(bytes([95]) + u32(chan) + u32(2) + string(b"other\n"))
+        if "exit_signal" in lie:
+            self.send(bytes([98]) + u32(chan) + string(b"exit-signal") + b"\0" + string(b"TERM") + b"\0" + string(b"") + string(b""))
+        elif "no_status" not in lie:
+            self.send(bytes([98]) + u32(chan) + string(b"exit-status") + b"\0" + u32(3))
+        if "exit_twice" in lie:
+            self.send(bytes([98]) + u32(chan) + string(b"exit-status") + b"\0" + u32(4))
+        self.send(bytes([96]) + u32(chan))
+        self.send(bytes([97]) + u32(chan))
+        self.log.append("closed")
+        # What the client says next: its CLOSE, then a DISCONNECT.
+        while True:
+            p = self.next_message()
+            if p[0] == 97:
+                self.log.append("client closed")
             if p[0] == 1:
                 self.log.append("client disconnected, reason %d" % struct.unpack(">I", p[1:5])[0])
                 return

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Records key exchanges of `examples/ssh` with other servers, for `tests/client_test.cho` (`docs/client.md` section 8).
+"""Records connections of `examples/ssh` to other servers, for `tests/client_test.cho` (`docs/client.md` section 8).
 
     CANCHO=/path/to/cancho python3 scripts/record.py      # writes tests/recorded.cho
 
 The client is given fixed entropy and a fixed user key (`--entropy`), so that its secrets, its share and so every byte it
-sends are the same when the test runs it again. A relay between it and the server keeps what each side sent. The test
-then feeds the server's bytes to a client started the same way, and must send the same bytes back, ask about the same
-host key, and end with the service accepted under the new keys: the exchange hash, the signature and the keys checked
-against a server that is not this package's code. A recording is made once and committed; run this again only when what
+sends are the same when the test runs it again. Each logs in with that key and runs `echo hello` with no input. A relay
+between it and the server keeps what each side sent. The test then feeds the server's bytes to a client started the
+same way, and must send the same bytes back, ask about the same host key, and end the way the recording did: `hello`
+on the output, exit status 0, the server's CLOSE answered and DISCONNECT sent. The exchange hash, the signature, the
+keys, the login's signature and the session are so checked against servers that are not this package's code. Dropbear
+logs the user in only as root (`servers.Dropbear`). A recording is made once and committed; run this again only when what
 the client sends changes on purpose (a new list, a new message), and say so in the commit.
 """
 import os
@@ -26,10 +28,15 @@ import servers  # noqa: E402
 ENTROPY = bytes(range(1, 33))
 USER_SEED = bytes(range(101, 133))
 
-# name, server class and its options, the client's setting, and the exchange and cipher the recording must have agreed.
+COMMAND = "echo hello"
+# The packets the client's buffers are sized for: the client says its largest packet in CHANNEL_OPEN, so the test must
+# size its buffers the same, and a buffer for `packet_max()` (71 KB) is more than a test's region gives one slice.
+PACKET = 16384
+
+# name, server class and its options, the client's setting, and the exchange the recording must have agreed.
 RECORDINGS = [
     ("dropbear_curve", servers.Dropbear, {}, "offer", 1),
-    ("asyncssh_hybrid", servers.Asyncssh, {}, "offer", 2),
+    ("asyncssh_hybrid", servers.Asyncssh, {"banner": b"recorded banner\n"}, "offer", 2),
     ("asyncssh_curve_gcm", servers.Asyncssh, {"kex": "curve25519-sha256", "ciphers": "aes256-gcm@openssh.com"}, "offer", 1),
     ("paramiko_hybrid_gcm", servers.Paramiko, {}, "require", 2),
 ]
@@ -72,7 +79,12 @@ def relay(listener, port, kept):
 
 
 def record(binary, work, cls, options, pq):
-    with cls(work, **options) as server:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    public = Ed25519PrivateKey.from_private_bytes(USER_SEED).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    with cls(work, user_public=public, **options) as server:
+        if not server.logins:
+            raise RuntimeError("%s cannot log the user in here (Dropbear needs root)" % server.name)
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -83,13 +95,13 @@ def record(binary, work, cls, options, pq):
         kept = {}
         t = threading.Thread(target=relay, args=(listener, server.port, kept))
         t.start()
-        r = subprocess.run([binary, "127.0.0.1", str(proxy), known, os.path.join(work, "user"), "alice", "--pq", pq,
-                            "--entropy", os.path.join(work, "entropy")], capture_output=True, timeout=60)
+        r = subprocess.run([binary, "127.0.0.1", str(proxy), known, os.path.join(work, "user"), server.user, "--pq", pq,
+                            "--entropy", os.path.join(work, "entropy"), "--packet", str(PACKET), "--", COMMAND], capture_output=True, timeout=60)
         t.join(30)
         listener.close()
-        if r.returncode != 0:
-            raise RuntimeError("the client did not finish the exchange with %s: %r" % (server.name, r.stderr))
-        return kept["client"], kept["server"], server.host_public, r.stdout.decode()
+        if r.returncode != 0 or r.stdout != b"hello\n":
+            raise RuntimeError("the client did not run the command on %s: %r %r" % (server.name, r.stdout, r.stderr))
+        return kept["client"], kept["server"], server.host_public, r.stderr.decode(), server.user
 
 
 def chunks(text, width):
@@ -104,15 +116,17 @@ def main():
     with open(os.path.join(work, "user"), "wb") as f:
         f.write(USER_SEED)
     out = ["edition 7;", "module client_recorded;", "",
-           "// Key exchanges of `examples/ssh` with servers that are not this package's, written by `scripts/record.py`: do",
-           "// not edit. Each is what the client sent and what the server sent, in hex, for the entropy and the user key",
-           "// below, which `tests/client_test.cho` starts a client with again.", "",
+           "// Connections of `examples/ssh` to servers that are not this package's, each a login and `echo hello`, written",
+           "// by `scripts/record.py`: do not edit. Each is what the client sent and what the server sent, in hex, for the",
+           "// entropy and the user key below, which `tests/client_test.cho` starts a client with again.", "",
            "pub fn entropy() -> [] &static [byte] {", '    return "%s";' % ENTROPY.hex(), "}", "",
            "pub fn user_seed() -> [] &static [byte] {", '    return "%s";' % USER_SEED.hex(), "}", "",
            "pub fn count() -> [] int {", "    return %d;" % len(RECORDINGS), "}", ""]
-    parts = {"client": [], "server": [], "host": [], "pq": [], "group": [], "name": []}
+    out += ["pub fn command() -> [] &static [byte] {", '    return "%s";' % COMMAND, "}", ""]
+    out += ["pub fn packet() -> [] int {", "    return %d;" % PACKET, "}", ""]
+    parts = {"client": [], "server": [], "host": [], "pq": [], "group": [], "name": [], "user": [], "banner": []}
     for i, (name, cls, options, pq, group) in enumerate(RECORDINGS):
-        client, server, host, said = record(binary, work, cls, options, pq)
+        client, server, host, said, user = record(binary, work, cls, options, pq)
         want = "exchanged " + ("mlkem768x25519-sha256" if group == 2 else "curve25519-sha256")
         if want not in said:
             raise RuntimeError("%s: %s, not %s" % (name, said, want))
@@ -123,12 +137,15 @@ def main():
         parts["pq"].append((i, {"off": 0, "offer": 1, "require": 2}[pq]))
         parts["group"].append((i, group))
         parts["name"].append((i, name))
-    for field in ("name", "pq", "group"):
-        kind = "&static [byte]" if field == "name" else "int"
+        parts["user"].append((i, user))
+        parts["banner"].append((i, options.get("banner", b"").decode().replace("\n", "\\n")))
+    texts = ("name", "user", "banner")
+    for field in ("name", "user", "banner", "pq", "group"):
+        kind = "&static [byte]" if field in texts else "int"
         out.append("pub fn %s(i: int) -> [] %s {" % (field, kind))
         for i, v in parts[field]:
-            out += ["    if i == %d {" % i, ('        return "%s";' if field == "name" else "        return %d;") % v, "    }"]
-        out += ['    return %s;' % ('""' if field == "name" else "0"), "}", ""]
+            out += ["    if i == %d {" % i, ('        return "%s";' if field in texts else "        return %d;") % v, "    }"]
+        out += ['    return %s;' % ('""' if field in texts else "0"), "}", ""]
     for field in ("host", "client", "server"):
         out.append("// In hex.")
         out.append("pub fn %s(i: int) -> [] &static [byte] {" % field)

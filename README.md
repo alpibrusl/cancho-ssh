@@ -40,7 +40,7 @@ One algorithm of each kind, a second cipher and a second key exchange, all of th
 
 with OpenSSH's strict key exchange (the Terrapin countermeasure) and re-keying when the client asks. No passwords,
 no forwarding, no SFTP. A client that shares no algorithm is refused and told why. The client is being built from
-[`docs/client.md`](docs/client.md): it does the key exchange, the hybrid included, and cannot log in yet.
+[`docs/client.md`](docs/client.md): it logs in with one Ed25519 key, the hybrid included, and runs one command.
 
 ## Using it
 

@@ -1,6 +1,8 @@
 edition 7;
 module ssh_client;
 import ssh_auth_client as auth;
+import ssh_channel as channel;
+import ssh_channel_client as chan;
 import ssh_kex as kex;
 import ssh_kex_client as kexc;
 import ssh_slot as slot;
@@ -11,16 +13,21 @@ import ssh_wire as wire;
 // the protocol.
 //
 //     start(ints, bytes, user_seed, user_public, user, entropy, pq_offer())
+//     command(ints, bytes, "uname -a")              // before or after the login
 //     loop:
 //         send pending(ints, bytes) to the server, then sent(ints, bytes, n)
 //         wants(ints):
 //             want_input     read from the server, feed(ints, bytes, data)
 //             want_host_key  is host_key(ints, bytes) the server meant? host_decide(ints, bytes, accept)
+//             want_data      received(ints, bytes) of stream(ints) (output, errors, or the server's banner);
+//                            consume(ints, bytes, n)
 //             want_nothing   the connection is over (failure(ints) says why): close, forget(ints, bytes)
+//         and write(ints, bytes, input), send_eof(ints, bytes) for the command's input.
 //
-// Slice 2 (`docs/client.md` section 11): the identification, the key exchange, the host's question, NEWKEYS both ways,
-// and the service request, the first packet under the new keys each way. `exchanged` says it is done. Every function
-// that answers an `int` answers a refusal (negative, `refusal_tag`) once the connection is over.
+// Slice 3 (`docs/client.md` section 11): the identification, the key exchange, the host's question, NEWKEYS both ways,
+// the login with the user's key, one session channel and `exec`, data both ways, the exit status, and the end: the
+// server's CLOSE answered, then DISCONNECT, which `ended_cleanly` says is the ordinary end. Every function that
+// answers an `int` answers a refusal (negative, `refusal_tag`) once the connection is over.
 
 pub fn ints_len() -> [] int {
     return slot.ints_len();
@@ -65,6 +72,19 @@ pub fn pq_offer() -> [] int {
 
 pub fn pq_require() -> [] int {
     return kexc.pq_require();
+}
+
+// What the bytes that wait for the host are (`want_data`).
+pub fn stream_output() -> [] int {
+    return slot.stream_output();
+}
+
+pub fn stream_errors() -> [] int {
+    return slot.stream_errors();
+}
+
+pub fn stream_banner() -> [] int {
+    return slot.stream_banner();
 }
 
 pub fn refusal_tag(code: int) -> [] &static [byte] {
@@ -263,8 +283,53 @@ fn dispatch[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] i
     if kind == wire.msg_service_accept() {
         return auth.on_service_accept(ints, bytes, at, n);
     }
-    if kind >= 50 {
-        // What the authentication and connection protocols send: slices 3 and 4.
+    if kind == wire.msg_userauth_failure() {
+        return auth.on_failure(ints);
+    }
+    if kind == wire.msg_userauth_success() {
+        return auth.on_success(ints, bytes, n);
+    }
+    if kind == wire.msg_userauth_banner() {
+        return auth.on_banner(ints, bytes, at, n);
+    }
+    if kind >= 50 && kind < 80 {
+        // A request (this side's to send), a PK_OK (no query was made), or a number of the authentication protocol
+        // that does not exist.
+        return wire.unexpected_message();
+    }
+    if kind >= 80 && phase != slot.phase_open() {
+        return wire.unexpected_message();
+    }
+    if kind == wire.msg_global_request() {
+        return channel.on_global_request(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_open_confirmation() {
+        return chan.on_confirmation(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_open_failure() {
+        return chan.on_open_failure(ints);
+    }
+    if kind == wire.msg_channel_window_adjust() {
+        return channel.on_window_adjust(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_data() || kind == wire.msg_channel_extended_data() {
+        return chan.on_data(ints, bytes, at, n, kind == wire.msg_channel_extended_data());
+    }
+    if kind == wire.msg_channel_eof() {
+        return channel.on_eof(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_close() {
+        return chan.on_close(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_request() {
+        return chan.on_request(ints, bytes, at, n);
+    }
+    if kind == wire.msg_channel_success() || kind == wire.msg_channel_failure() {
+        return chan.on_answer(ints, bytes, at, n, kind == wire.msg_channel_success());
+    }
+    if kind >= 80 && kind < 128 {
+        // REQUEST_SUCCESS and REQUEST_FAILURE (this side asks nothing), CHANNEL_OPEN (no channel is offered to a
+        // client), and numbers of the connection protocol that do not exist.
         return wire.unexpected_message();
     }
     return unimplemented(ints, bytes);
@@ -294,11 +359,16 @@ fn run[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
             } else if n == 0 {
                 go = false;
             } else {
-                let handled = dispatch(ints, bytes, slot.payload_at(ints), n);
+                var handled = dispatch(ints, bytes, slot.payload_at(ints), n);
+                if handled == 0 {
+                    // Done with, unless it waits for the host (1: a banner or data, `want_data`).
+                    slot.done(ints, bytes);
+                }
+                if handled >= 0 {
+                    handled = chan.step(ints, bytes);
+                }
                 if handled < 0 {
                     fail(ints, bytes, handled);
-                } else {
-                    slot.done(ints, bytes);
                 }
             }
         }
@@ -365,7 +435,7 @@ pub fn feed[&i, &b, &d](ints: &!i [int], bytes: &!b [byte], data: &d [byte]) -> 
     return took;
 }
 
-// What the host must do next: `want_input`, `want_host_key` or `want_nothing`.
+// What the host must do next: `want_input`, `want_host_key`, `want_data` or `want_nothing`.
 pub fn wants[&i](ints: &i [int]) -> [] int {
     return ints[slot.i_want()];
 }
@@ -438,6 +508,114 @@ pub fn group[&i](ints: &i [int]) -> [] int {
 // Is the first exchange over, the new keys in use each way, and the service accepted under them?
 pub fn exchanged[&i](ints: &i [int]) -> [] bool {
     return ints[slot.i_phase()] >= slot.phase_auth() && ints[slot.i_phase()] != slot.phase_ended();
+}
+
+// The command the session runs (`exec`), 1 to `command_cap()` bytes; once, before or after the login: it is sent as
+// soon as the channel is open. Too long is `ssh-command-too-long` and ends the connection before anything of it is
+// sent; empty, or a second command, is `ssh-bad-start`.
+pub fn command[&i, &b, &c](ints: &!i [int], bytes: &!b [byte], text: &c [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if len(text) > slot.command_cap() {
+        return fail(ints, bytes, wire.command_too_long());
+    }
+    if len(text) == 0 || ints[slot.i_command_len()] > 0 {
+        return fail(ints, bytes, wire.bad_start());
+    }
+    copy_into(bytes[slot.b_command()..slot.b_command() + len(text)], text);
+    ints[slot.i_command_len()] = len(text);
+    let stepped = chan.step(ints, bytes);
+    if stepped < 0 {
+        return fail(ints, bytes, stepped);
+    }
+    return 0;
+}
+
+pub fn command_cap() -> [] int {
+    return slot.command_cap();
+}
+
+// Which stream the bytes that wait are (`want_data`): `stream_output`, `stream_errors` or `stream_banner`. A banner is
+// the server's text, shown before the login ends (RFC 4252 section 5.4): a host that shows it must treat it as
+// bytes from the server, control bytes and all.
+pub fn stream[&i](ints: &i [int]) -> [] int {
+    return ints[slot.i_stream()];
+}
+
+// The bytes that wait for the host (`want_data`).
+pub fn received[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    let at = slot.b_in() + ints[slot.i_in_start()] + ints[slot.i_data_at()];
+    return bytes[at..at + ints[slot.i_data_len()]];
+}
+
+// The host took `n` of the received bytes; the server's window is raised as they are taken.
+pub fn consume[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if ints[slot.i_want()] != slot.want_data() {
+        return 0;
+    }
+    let taken = chan.consume(ints, bytes, n);
+    if taken < 0 {
+        return fail(ints, bytes, taken);
+    }
+    return run(ints, bytes);
+}
+
+// Input for the command. Answers how many bytes were taken: fewer than `len(data)`, or 0, before `exec` went, when the
+// server's window, a key exchange or the output buffer is in the way. Send what is pending and give the rest again.
+pub fn write[&i, &b, &d](ints: &!i [int], bytes: &!b [byte], data: &d [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if slot.has(ints, slot.f_eof_wanted()) {
+        return 0;
+    }
+    let wrote = channel.write(ints, bytes, data);
+    if wrote < 0 {
+        return fail(ints, bytes, wrote);
+    }
+    return wrote;
+}
+
+// The host has no more input: EOF goes once `exec` has, and `write` takes nothing after it.
+pub fn send_eof[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    slot.set_flag(ints, slot.f_eof_wanted());
+    let stepped = chan.step(ints, bytes);
+    if stepped < 0 {
+        return fail(ints, bytes, stepped);
+    }
+    return 0;
+}
+
+// Did the server take the user's key?
+pub fn authenticated[&i](ints: &i [int]) -> [] bool {
+    return ints[slot.i_phase()] == slot.phase_open();
+}
+
+// Is the session channel open? (`command_granted`: and did the server grant `exec` on it?)
+pub fn session_open[&i](ints: &i [int]) -> [] bool {
+    return slot.has(ints, slot.f_channel_open()) && ints[slot.i_phase()] == slot.phase_open();
+}
+
+pub fn command_granted[&i](ints: &i [int]) -> [] bool {
+    return slot.has(ints, slot.f_exec_granted());
+}
+
+// The command's exit status: -1 until the server sent one, then 0 to 255, or 256 when it ended by a signal (whose
+// name is not kept). Kept after the connection ends.
+pub fn exit_status[&i](ints: &i [int]) -> [] int {
+    return ints[slot.i_exit_status()];
+}
+
+// Has the server said the session will send no more output?
+pub fn peer_eof[&i](ints: &i [int]) -> [] bool {
+    return slot.has(ints, slot.f_peer_eof());
 }
 
 // Ends the connection from this side: DISCONNECT is pending after it.

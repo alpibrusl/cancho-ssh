@@ -40,14 +40,18 @@ jobs:
   # OpenSSH has `mlkem768x25519-sha256` since 9.9 and warns of an exchange without one since 10.1; ubuntu-24.04 has
   # 9.6: the job above checks the hybrid with
   # asyncssh and skips OpenSSH's. This one runs the same stage where OpenSSH is newer, and there a client without
-  # the hybrid is a failure, not a skip.
+  # the hybrid is a failure, not a skip. It runs as root, and the container may make a mount namespace, so Dropbear
+  # logs the client's user in there (scripts/servers.py) where the job above, not root, skips it.
   openssh-hybrid:
     runs-on: ubuntu-24.04
-    container: ubuntu:26.04
+    container:
+      image: ubuntu:26.04
+      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined
     timeout-minutes: 45
     env:
       INTEROP_NEED_HYBRID: "1"
       CLIENT_NEED_SSHD: "1"
+      CLIENT_NEED_LOGINS: "1"
     steps:
       - name: tools
         run: |

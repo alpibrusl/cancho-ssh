@@ -4,11 +4,15 @@ installed, Dropbear's server, asyncssh's and paramiko's.
 
     CANCHO=/path/to/cancho python3 scripts/client_interop.py [--first-failure]
 
-Slice 2: the key exchange with each, under each setting and each cipher it has, and a server whose key the known hosts
-file does not list refused. A server that is not installed is said and skipped, except OpenSSH's when
-CLIENT_NEED_SSHD=1 (CI installs it). Exit status 0 if every check passed.
+Slice 3: with each, under each setting and each cipher it has, the key exchange, the login and a command; and, with
+each as it comes, the command's output, errors and exit status kept apart, an exit by a signal, output and input
+larger than the windows, the banner shown, a user key the server does not know refused, and a server whose key the
+known hosts file does not list refused. A server that is not installed is said and skipped, except OpenSSH's when
+CLIENT_NEED_SSHD=1 (CI installs it); Dropbear logs nobody in without root (`servers.Dropbear`), which is said, and is
+a failure when CLIENT_NEED_LOGINS=1 (CI's container is root). Exit status 0 if every check passed.
 """
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -64,17 +68,41 @@ def offers_hybrid(port):
         return HYBRID in payload[21:21 + n].decode().split(",")
 
 
+BANNER = b"Welcome\x07 here\n"
+SHOWN = "Welcome? here\n"
+
+
 def main():
     binary = build()
     work = tempfile.mkdtemp(prefix="cancho-ssh-client-")
     user = os.path.join(work, "user")
     with open(user, "wb") as f:
         f.write(os.urandom(32))
+    with open(user, "rb") as f:
+        user_public = public_of(f.read())
+    other = os.path.join(work, "other_user")
+    with open(other, "wb") as f:
+        f.write(os.urandom(32))
+    rng = random.Random(3)
+    big_input = os.path.join(work, "big_input")
+    big = bytes(rng.getrandbits(8) for _ in range(700000))
+    with open(big_input, "wb") as f:
+        f.write(big)
+    empty = os.path.join(work, "empty")
+    open(empty, "wb").close()
+    seq = "".join("%d\n" % k for k in range(1, 400001)).encode()
 
-    def run(server, pq, known=None):
-        r = subprocess.run([binary, "127.0.0.1", str(server.port), known or server.known_hosts, user, "alice", "--pq", pq],
-                           capture_output=True, timeout=60)
-        return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+    def run(server, pq, command=(), known=None, key=None, input=None):
+        args = [binary, "127.0.0.1", str(server.port), known or server.known_hosts, key or user, server.user, "--pq", pq]
+        if input:
+            args += ["--input", input]
+        if command:
+            args += ["--"] + list(command)
+        r = subprocess.run(args, capture_output=True, timeout=120)
+        return r.returncode, r.stdout, r.stderr.decode("utf-8", "replace")
+
+    def told(code, out, err, server):
+        return "exit %d\nstdout %r\nstderr %s\nserver %s" % (code, out[:300], err[-800:], server.log()[-800:])
 
     # Each server once as it comes, and once narrowed to AES-256-GCM where it can be (Dropbear's cannot from the command line).
     narrowed = {"openssh": {"ciphers": GCM}, "asyncssh": {"ciphers": GCM}}
@@ -82,31 +110,69 @@ def main():
         for options in ({},) + ((narrowed[cls.name],) if cls.name in narrowed else ()):
             label = cls.name + (" with AES-256-GCM only" if options else "")
             try:
-                with cls(work, **options) as server:
+                with cls(work, user_public=user_public, banner=BANNER, **options) as server:
                     hybrid = offers_hybrid(server.port)
-                    for pq in ("offer", "off", "require"):
-                        code, said = run(server, pq)
-                        if pq == "require" and not hybrid:
-                            check("%s, --pq require, is refused: it has no hybrid" % label,
-                                  code == 1 and "refused: ssh-no-common-algorithm" in said, said + server.log()[-600:])
+                    if not server.logins:
+                        if os.environ.get("CLIENT_NEED_LOGINS") == "1":
+                            check("%s logs the test's user in (CLIENT_NEED_LOGINS=1)" % label, False, "it cannot here: not root")
                         else:
-                            group = HYBRID if (pq != "off" and hybrid) else CURVE
-                            check("%s, --pq %s: the exchange is %s and the service is accepted under its keys" % (label, pq, group),
-                                  code == 0 and ("exchanged " + group + "\n") in said, said + server.log()[-600:])
-                    if not options:
-                        stranger = os.path.join(work, "stranger")
-                        with open(stranger, "w") as f:
-                            f.write("[127.0.0.1]:%d %s\n" % (server.port, servers.key_line(os.urandom(32))))
-                        code, said = run(server, "offer", stranger)
-                        check("%s: a key the known hosts file does not list is refused" % label,
-                              code == 1 and "refused: ssh-host-key-refused" in said, said)
-                        # The name is the address and the port: the same key under port 22's name is not this server's.
-                        wrong = os.path.join(work, "wrong_name")
-                        with open(wrong, "w") as f:
-                            f.write("127.0.0.1 %s\n" % servers.key_line(server.host_public))
-                        code, said = run(server, "offer", wrong)
-                        check("%s: the key under another name is refused" % label,
-                              code == 1 and "refused: ssh-host-key-refused" in said, said)
+                            print("skip %s's logins: it can log the test's user in only as root" % label)
+                    for pq in ("offer", "off", "require"):
+                        if pq == "require" and not hybrid:
+                            code, out, err = run(server, pq, ["echo", "hello"])
+                            check("%s, --pq require, is refused: it has no hybrid" % label,
+                                  code == 255 and "refused: ssh-no-common-algorithm" in err, told(code, out, err, server))
+                            continue
+                        group = HYBRID if (pq != "off" and hybrid) else CURVE
+                        if server.logins:
+                            code, out, err = run(server, pq, ["echo", "hello"])
+                            check("%s, --pq %s: %s, the login, and a command's output" % (label, pq, group),
+                                  code == 0 and out == b"hello\n" and ("exchanged " + group + "\n") in err, told(code, out, err, server))
+                        else:
+                            code, out, err = run(server, pq)
+                            check("%s, --pq %s: %s, and the key not taken" % (label, pq, group),
+                                  code == 255 and ("exchanged " + group + "\n") in err and "refused: ssh-auth-refused" in err,
+                                  told(code, out, err, server))
+                    if options:
+                        continue
+                    if server.logins:
+                        code, out, err = run(server, "offer", ["printf out; printf err >&2; exit 3"])
+                        check("%s: output and errors kept apart, and the exit status" % label,
+                              code == 3 and out == b"out" and err.count("err") == 1 and "ssh: refused" not in err, told(code, out, err, server))
+                        check("%s: the banner shown before the login, its control byte as ?" % label, SHOWN in err, told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["seq 1 400000"])
+                        check("%s: 2.7 MB of output, past the window this side offers" % label, code == 0 and out == seq,
+                              told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["seq 1 400000 >&2"])
+                        check("%s: 2.7 MB of errors, past the window" % label,
+                              code == 0 and out == b"" and err.encode().count(b"\n399999\n") == 1, told(code, out, err, server)[:600])
+                        code, out, err = run(server, "offer", ["cat"], input=big_input)
+                        check("%s: 700 KB of input, past the server's window, back through cat" % label, code == 0 and out == big,
+                              told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["cat; echo done"], input=empty)
+                        check("%s: no input, and its end seen" % label, code == 0 and out == b"done\n", told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["kill -TERM $$"])
+                        by_signal = "ended by a signal" in err or cls.name == "paramiko"
+                        check("%s: a command ended by a signal" % label, code == 255 and by_signal, told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["echo " + "a" * 251])
+                        check("%s: a command of 256 bytes, the most" % label, code == 0 and out == b"a" * 251 + b"\n",
+                              told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["echo", "hello"], key=other)
+                        check("%s: a user key the server does not know is refused" % label,
+                              code == 255 and out == b"" and "refused: ssh-auth-refused" in err, told(code, out, err, server))
+                    stranger = os.path.join(work, "stranger")
+                    with open(stranger, "w") as f:
+                        f.write("[127.0.0.1]:%d %s\n" % (server.port, servers.key_line(os.urandom(32))))
+                    code, out, err = run(server, "offer", ["echo", "hello"], known=stranger)
+                    check("%s: a key the known hosts file does not list is refused" % label,
+                          code == 255 and out == b"" and "refused: ssh-host-key-refused" in err, told(code, out, err, server))
+                    # The name is the address and the port: the same key under port 22's name is not this server's.
+                    wrong = os.path.join(work, "wrong_name")
+                    with open(wrong, "w") as f:
+                        f.write("127.0.0.1 %s\n" % servers.key_line(server.host_public))
+                    code, out, err = run(server, "offer", ["echo", "hello"], known=wrong)
+                    check("%s: the key under another name is refused" % label,
+                          code == 255 and "refused: ssh-host-key-refused" in err, told(code, out, err, server))
             except servers.Missing as e:
                 if cls.name == "openssh" and os.environ.get("CLIENT_NEED_SSHD") == "1":
                     check("OpenSSH's sshd is installed (CLIENT_NEED_SSHD=1)", False, str(e))
@@ -118,11 +184,17 @@ def main():
         hashed = os.path.join(work, "hashed")
         with open(hashed, "w") as f:
             f.write("|1|c2FsdHNhbHRzYWx0c2FsdHNhbHQ=|aGFzaGhhc2hoYXNoaGFzaGhhc2g= %s\n" % servers.key_line(server.host_public))
-        code, said = run(server, "offer", hashed)
+        code, out, err = run(server, "offer", ["echo", "hello"], known=hashed)
         check("a hashed known hosts file is refused, saying it is hashed",
-              code == 1 and "hashed names" in said and "refused: ssh-host-key-refused" in said, said)
+              code == 255 and "hashed names" in err and "refused: ssh-host-key-refused" in err, err)
     print("all passed" if not failed else "%d failed" % len(failed))
     return 1 if failed else 0
+
+
+def public_of(seed):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 
 
 if __name__ == "__main__":

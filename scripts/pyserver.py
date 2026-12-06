@@ -1,44 +1,167 @@
 #!/usr/bin/env python3
 """A server of asyncssh's or paramiko's, for the client's tests (`scripts/servers.py`).
 
-    pyserver.py asyncssh|paramiko <port> <host-key-file> --kex NAMES --ciphers NAMES
+    pyserver.py asyncssh|paramiko <port> <host-key-file> --kex NAMES --ciphers NAMES --authorized FILE [--banner FILE]
 
 Listens on 127.0.0.1:<port>, with the Ed25519 host key in <host-key-file> (OpenSSH's format), and takes connections
 until it is killed. `--kex` and `--ciphers`, comma-separated, narrow what it offers; empty leaves the library's own.
-It lets nobody log in: the key exchange and the service request are what slice 2 of the client asks of it.
+The keys in the `--authorized` file (OpenSSH's `authorized_keys`) may log in as anyone, by public key only, and run a
+command, by `sh -c`, with its input, output, errors and exit status (or signal) passed through. `--banner` is sent
+before the login.
 """
+import base64
+import subprocess
 import sys
+import threading
 
 
-def run_asyncssh(port, key, kex, ciphers):
+def authorized_keys(path):
+    """The 32-byte Ed25519 keys of an `authorized_keys` file."""
+    keys = []
+    with open(path) as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "ssh-ed25519":
+                keys.append(base64.b64decode(parts[1])[19:51])
+    return keys
+
+
+def run_asyncssh(port, key, kex, ciphers, authorized, banner):
     import asyncio
+    import signal
     import asyncssh
+    import logging
+    import os
+    if os.environ.get("PYSERVER_DEBUG"):
+        logging.basicConfig(level=logging.DEBUG)
+        asyncssh.set_debug_level(2)
+
+    class Server(asyncssh.SSHServer):
+        def connection_made(self, conn):
+            self.conn = conn
+
+        def begin_auth(self, username):
+            if banner:
+                self.conn.send_auth_banner(banner)
+            return True
+
+    async def handle(process):
+        command = process.command
+        if command is None:
+            process.exit(1)
+            return
+        child = await asyncio.create_subprocess_shell(command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                      stderr=asyncio.subprocess.PIPE)
+
+        async def feed():
+            while True:
+                data = await process.stdin.read(32768)
+                if not data:
+                    break
+                child.stdin.write(data)
+                await child.stdin.drain()
+            child.stdin.close()
+
+        async def drain(source, sink):
+            while True:
+                data = await source.read(32768)
+                if not data:
+                    break
+                sink.write(data)
+                await sink.drain()
+
+        feeding = asyncio.ensure_future(feed())
+        await asyncio.gather(drain(child.stdout, process.stdout), drain(child.stderr, process.stderr))
+        code = await child.wait()
+        feeding.cancel()
+        if code < 0:
+            process.exit_with_signal(signal.Signals(-code).name[3:])
+        else:
+            process.exit(code)
 
     async def main():
-        options = {}
+        # asyncssh refuses an `authorized_keys` file with no line in it: no file then, and nobody logs in.
+        options = {"authorized_client_keys": authorized} if authorized_keys(authorized) else {}
         if kex:
             options["kex_algs"] = kex
         if ciphers:
             options["encryption_algs"] = ciphers
-        await asyncssh.listen("127.0.0.1", port, server_host_keys=[key], **options)
+        await asyncssh.listen("127.0.0.1", port, server_host_keys=[key], server_factory=Server, process_factory=handle,
+                              encoding=None, **options)
         await asyncio.Event().wait()
 
     asyncio.run(main())
 
 
-def run_paramiko(port, key, kex, ciphers):
+def run_paramiko(port, key, kex, ciphers, authorized, banner):
     import socket
-    import threading
     import paramiko
+    import logging
+    import os
+    if os.environ.get("PYSERVER_DEBUG"):
+        logging.basicConfig(level=logging.DEBUG)
 
     host_key = paramiko.Ed25519Key.from_private_key_file(key)
+    allowed = authorized_keys(authorized)
 
-    class Nobody(paramiko.ServerInterface):
+    class Server(paramiko.ServerInterface):
+        def __init__(self):
+            self.commands = {}
+
         def get_allowed_auths(self, username):
             return "publickey"
 
+        def get_banner(self):
+            if banner:
+                return (banner, "en")
+            return (None, None)
+
         def check_auth_publickey(self, username, key):
+            if key.get_name() == "ssh-ed25519" and key.asbytes()[19:51] in allowed:
+                return paramiko.AUTH_SUCCESSFUL
             return paramiko.AUTH_FAILED
+
+        def check_channel_request(self, kind, chanid):
+            if kind == "session":
+                return paramiko.OPEN_SUCCEEDED
+            return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+        def check_channel_exec_request(self, channel, command):
+            threading.Thread(target=run_command, args=(channel, command), daemon=True).start()
+            return True
+
+    def run_command(channel, command):
+        # The command's input goes through a buffer of 128 KiB, written only when full or at the end (Python 3.14's
+        # default, named so every Python does it): a client that waits to read before it has written all it may
+        # waits for ever (`docs/client.md` section 11).
+        child = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 bufsize=131072)
+
+        def feed():
+            while True:
+                data = channel.recv(32768)
+                if not data:
+                    break
+                child.stdin.write(data)
+            child.stdin.close()
+
+        def drain(source, send):
+            while True:
+                data = source.read1(32768)
+                if not data:
+                    break
+                send(data)
+
+        threads = [threading.Thread(target=feed, daemon=True),
+                   threading.Thread(target=drain, args=(child.stderr, channel.sendall_stderr), daemon=True)]
+        for t in threads:
+            t.start()
+        drain(child.stdout, channel.sendall)
+        threads[1].join()
+        code = child.wait()
+        channel.send_exit_status(code if code >= 0 else 255)
+        channel.shutdown_write()
+        channel.close()
 
     def serve(conn):
         t = paramiko.Transport(conn)
@@ -49,8 +172,11 @@ def run_paramiko(port, key, kex, ciphers):
             options.ciphers = ciphers
         t.add_server_key(host_key)
         try:
-            t.start_server(server=Nobody())
-            t.join(30)
+            t.start_server(server=Server())
+            # A channel paramiko gives back and nobody holds is closed when it is collected: keep them.
+            channels = []
+            while t.is_active():
+                channels.append(t.accept(1))
         except Exception:
             pass
         t.close()
@@ -67,12 +193,22 @@ def run_paramiko(port, key, kex, ciphers):
 def main():
     which, port, key = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     args = sys.argv[4:]
-    kex = args[args.index("--kex") + 1].split(",") if "--kex" in args and args[args.index("--kex") + 1] else None
-    ciphers = args[args.index("--ciphers") + 1].split(",") if "--ciphers" in args and args[args.index("--ciphers") + 1] else None
+
+    def option(name):
+        if name in args and args[args.index(name) + 1]:
+            return args[args.index(name) + 1]
+        return None
+    kex = option("--kex").split(",") if option("--kex") else None
+    ciphers = option("--ciphers").split(",") if option("--ciphers") else None
+    authorized = option("--authorized")
+    banner = None
+    if option("--banner"):
+        with open(option("--banner"), "rb") as f:
+            banner = f.read().decode("utf-8", "replace")
     if which == "asyncssh":
-        run_asyncssh(port, key, kex, ciphers)
+        run_asyncssh(port, key, kex, ciphers, authorized, banner)
     else:
-        run_paramiko(port, key, kex, ciphers)
+        run_paramiko(port, key, kex, ciphers, authorized, banner)
 
 
 if __name__ == "__main__":

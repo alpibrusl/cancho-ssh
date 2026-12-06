@@ -227,8 +227,11 @@ pub fn disconnect_reason(code: int) -> [] int {
     if code == host_closed() {
         return 11;
     }
-    if code == auth_tries() {
+    if code == auth_tries() || code == auth_refused() {
         return 14;
+    }
+    if code == channel_refused() || code == command_too_long() {
+        return 11;
     }
     return 2;
 }
@@ -289,6 +292,10 @@ pub fn msg_userauth_failure() -> [] int {
 
 pub fn msg_userauth_success() -> [] int {
     return 52;
+}
+
+pub fn msg_userauth_banner() -> [] int {
+    return 53;
 }
 
 pub fn msg_userauth_pk_ok() -> [] int {

@@ -190,6 +190,25 @@ pub fn i_since_kex() -> [] int {
     return 129;
 }
 
+// Which stream the bytes that wait for the host are from (`stream_output`, `stream_errors`, `stream_banner`): the
+// client's use of the server's count of sessions (`i_session_count`), a place each role has and the other does not
+// read (`docs/client.md` section 3, as built in slice 3).
+pub fn i_stream() -> [] int {
+    return 31;
+}
+
+pub fn stream_output() -> [] int {
+    return 1;
+}
+
+pub fn stream_errors() -> [] int {
+    return 2;
+}
+
+pub fn stream_banner() -> [] int {
+    return 3;
+}
+
 // The prepared AES-GCM key each way, `cipher.gcm_context_len()` words each.
 pub fn i_read_gcm() -> [] int {
     return 130;
@@ -335,6 +354,37 @@ pub fn f_hybrid() -> [] int {
 // The client sent its NEWKEYS: the server's may be read.
 pub fn f_newkeys_sent() -> [] int {
     return 4096;
+}
+
+// The client's, from slice 3 (`docs/client.md` sections 5 and 6): the signed `publickey` request went; CHANNEL_OPEN
+// went; `exec` went, and the server granted it; the host has no more input, and EOF went; an exit status or signal
+// came.
+pub fn f_request_sent() -> [] int {
+    return 8192;
+}
+
+pub fn f_open_sent() -> [] int {
+    return 16384;
+}
+
+pub fn f_exec_sent() -> [] int {
+    return 32768;
+}
+
+pub fn f_exec_granted() -> [] int {
+    return 65536;
+}
+
+pub fn f_eof_wanted() -> [] int {
+    return 131072;
+}
+
+pub fn f_eof_sent() -> [] int {
+    return 262144;
+}
+
+pub fn f_exit_kept() -> [] int {
+    return 524288;
 }
 
 pub fn has[&i](ints: &i [int], flag: int) -> [] bool {
