@@ -44,7 +44,7 @@ wanted() { [ -z "$only" ] && case "$skip" in *" $1 "*) return 1 ;; esac; [ -z "$
 fail() { echo "gate: FAILED at stage $1" >&2; exit 1; }
 stage() { echo "gate: $1" >&2; }
 
-package="src/auth.cho src/auth_client.cho src/channel.cho src/cipher.cho src/client.cho src/kex.cho src/kex_client.cho src/server.cho src/sha256.cho src/slot.cho src/wire.cho"
+package="src/auth.cho src/auth_client.cho src/channel.cho src/channel_client.cho src/cipher.cho src/client.cho src/kex.cho src/kex_client.cho src/server.cho src/sha256.cho src/slot.cho src/wire.cho"
 probe="tests/probes/bare.cho examples/sshd/shell.cho $package"
 mkdir -p build
 
@@ -104,7 +104,7 @@ tests/sha256_test.cho 5
 tests/wire_test.cho 6
 tests/cipher_test.cho 7
 tests/server_test.cho 25
-tests/client_test.cho 9
+tests/client_test.cho 11
 LIST
 fi
 

@@ -328,12 +328,14 @@ fails when that happens, which is how it was seen. The mutants are the checks th
 survivor of the first run is what that is worth.
 
 The client's slice 2 ([`client.md`](client.md) section 11) adds nine, whose names begin `client:`, all caught: five by
-the lying server, two by the client's interoperation, two by `tests`. The server's 34 are unchanged.
+the lying server, two by the client's interoperation, two by `tests`. Slice 3 adds thirteen (the login and the
+session, and one of `examples/ssh`, whose name begins `example:`), all caught: ten by the lying server, two by the
+client's interoperation, one by `tests`. The server's 34 are unchanged.
 
 ## 10. What this does not do
 
-- **No client that logs in.** [`client.md`](client.md) is the design of one; its key exchange is built (slice 2),
-  its login and session are not.
+- **A client of one command.** [`client.md`](client.md) is its design; it logs in with one Ed25519 key and runs one
+  command (slice 3). It does not yet start a re-key itself, or open a shell or a terminal (slice 4).
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.

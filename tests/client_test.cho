@@ -7,18 +7,27 @@ import ssh_slot as slot;
 import ssh_wire as wire;
 import ssh_test_support as support;
 
-// The client, fed by hand (`docs/client.md` section 8). The judges are other servers: `tests/recorded.cho` holds key
-// exchanges of `examples/ssh` with Dropbear's, asyncssh's and paramiko's servers, and a client started with the same
-// entropy must send the same bytes, ask about the same key and end with the service accepted under the new keys. What
-// the recordings are made to say wrong is the server lying; `scripts/minisshd.py` lies in the ways that need packets
-// framed again.
+// The client, fed by hand (`docs/client.md` section 8). The judges are other servers: `tests/recorded.cho` holds
+// connections of `examples/ssh` to Dropbear's, asyncssh's and paramiko's servers, each a login and `echo hello`, and a
+// client started with the same entropy and key must send the same bytes, ask about the same key, and end as the
+// recording did: the output, the banner, exit status 0 and a clean end. What the recordings are made to say wrong is
+// the server lying; `scripts/minisshd.py` lies in the ways that need packets framed again.
 
 fn bytes_len() -> [] int {
     return ssh.bytes_len(ssh.packet_min());
 }
 
-// A client started as the recordings were, with `pq`.
+// The buffers the recordings were made with: the client says its largest packet in CHANNEL_OPEN.
+fn recorded_len() -> [] int {
+    return ssh.bytes_len(rec.packet());
+}
+
+// A client started as the recordings were, with `pq`, as `alice`.
 fn begin[&i, &b](ints: &!i [int], bytes: &!b [byte], pq: int) -> [] int {
+    return begin_as(ints, bytes, pq, "alice");
+}
+
+fn begin_as[&i, &b, &u](ints: &!i [int], bytes: &!b [byte], pq: int, user: &u [byte]) -> [] int {
     var started = 0;
     region r {
         let seed = alloc_slice[r](32, byte_of(0));
@@ -27,7 +36,7 @@ fn begin[&i, &b](ints: &!i [int], bytes: &!b [byte], pq: int) -> [] int {
         support.unhex(rec.user_seed(), seed);
         support.unhex(rec.entropy(), entropy);
         ed25519.public_key_from_seed(seed, public);
-        started = ssh.start(ints, bytes, seed, public, "alice", entropy, pq);
+        started = ssh.start(ints, bytes, seed, public, user, entropy, pq);
     }
     return started;
 }
@@ -68,10 +77,16 @@ fn reply_at[&s](server: &s [byte]) -> [] int {
 }
 
 // The `i`th recording replayed into a fresh client, with `server` (its bytes, perhaps changed) and the host's answer
-// `accept`. Answers what the connection ended with (0 if it did not), and leaves what the client sent in `out[0..*sent]`.
+// `accept`. Answers what the connection ended with (0 if it did not), and leaves what the client sent in
+// `out[0..sent[0]]` and the command's output in `out[len(out) - 256..][0..sent[1]]`. A banner must be the recording's.
 fn replay[&i, &b, &s, &o, &n](ints: &!i [int], bytes: &!b [byte], k: int, server: &s [byte], accept: bool, out: &!o [byte], sent: &!n [int]) -> [] int {
-    test.assert_eq(begin(ints, bytes, rec.pq(k)), 0);
-    var at = drain(ints, bytes, out, 0);
+    test.assert_eq(len(bytes), recorded_len());
+    test.assert_eq(begin_as(ints, bytes, rec.pq(k), rec.user(k)), 0);
+    test.assert_eq(ssh.command(ints, bytes, rec.command()), 0);
+    test.assert_eq(ssh.send_eof(ints, bytes), 0);
+    let kept = len(out) - 256;
+    sent[1] = 0;
+    var at = drain(ints, bytes, out[0..kept], 0);
     var from = 0;
     var going = true;
     var asked = 0;
@@ -87,16 +102,26 @@ fn replay[&i, &b, &s, &o, &n](ints: &!i [int], bytes: &!b [byte], k: int, server
                 test.assert(wire.equal(ssh.host_key(ints, bytes), host));
             }
             ssh.host_decide(ints, bytes, accept);
-            at = drain(ints, bytes, out, at);
-        } else if ssh.exchanged(ints) {
-            ssh.disconnect(ints, bytes);
-            at = drain(ints, bytes, out, at);
+            at = drain(ints, bytes, out[0..kept], at);
+        } else if want == ssh.want_data() {
+            let data = ssh.received(ints, bytes);
+            if ssh.stream(ints) == ssh.stream_banner() {
+                test.assert(wire.equal(data, rec.banner(k)));
+            } else {
+                test.assert_eq(ssh.stream(ints), ssh.stream_output());
+                if sent[1] + len(data) <= 256 {
+                    copy_into(out[kept + sent[1]..kept + sent[1] + len(data)], data);
+                }
+                sent[1] = sent[1] + len(data);
+            }
+            ssh.consume(ints, bytes, len(data));
+            at = drain(ints, bytes, out[0..kept], at);
         } else if from < len(server) {
             let took = ssh.feed(ints, bytes, server[from..len(server)]);
             if took > 0 {
                 from = from + took;
             }
-            at = drain(ints, bytes, out, at);
+            at = drain(ints, bytes, out[0..kept], at);
             if took <= 0 && ssh.wants(ints) == ssh.want_input() {
                 going = false;
             }
@@ -155,25 +180,29 @@ fn test_the_setting_decides_the_list() -> [] int {
     return 0;
 }
 
-// Each recording, replayed: the same bytes sent, the same key asked about, the exchange the server agreed, and the
-// service accepted under the new keys each way.
+// Each recording, replayed: the same bytes sent, the same key asked about, the login, the command's output and status,
+// and the end: the server's CLOSE answered with the client's, then DISCONNECT by application.
 fn test_the_recorded_exchanges_replay_byte_for_byte() -> [] int {
     var k = 0;
     while k < rec.count() {
         region r {
             let ints = alloc_slice[r](ssh.ints_len(), 0);
-            let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+            let bytes = alloc_slice[r](recorded_len(), byte_of(0));
             let server = alloc_slice[r](len(rec.server(k)) / 2, byte_of(0));
             let client = alloc_slice[r](len(rec.client(k)) / 2, byte_of(0));
             let out = alloc_slice[r](8192, byte_of(0));
-            let sent = alloc_slice[r](1, 0);
+            let sent = alloc_slice[r](2, 0);
             support.unhex(rec.server(k), server);
             support.unhex(rec.client(k), client);
             let ended = replay(ints, bytes, k, server, true, out, sent);
             test.assert_eq(ended, wire.host_closed());
+            test.assert(ssh.ended_cleanly(ended));
             test.assert_eq(sent[0], len(client));
             test.assert(wire.equal(out[0..sent[0]], client));
-            test.assert_eq(ints[slot.i_exit_status()], -1);
+            test.assert_eq(sent[1], 6);
+            test.assert(wire.equal(out[8192 - 256..8192 - 250], "hello\n"));
+            test.assert_eq(ssh.exit_status(ints), 0);
+            test.assert(ssh.command_granted(ints));
         }
         k = k + 1;
     }
@@ -186,7 +215,7 @@ fn test_the_group_is_the_one_agreed() -> [] int {
     while k < rec.count() {
         region r {
             let ints = alloc_slice[r](ssh.ints_len(), 0);
-            let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+            let bytes = alloc_slice[r](recorded_len(), byte_of(0));
             let server = alloc_slice[r](len(rec.server(k)) / 2, byte_of(0));
             support.unhex(rec.server(k), server);
             begin(ints, bytes, rec.pq(k));
@@ -206,10 +235,10 @@ fn test_the_hosts_no_ends_the_connection_with_a_disconnect_in_the_clear() -> [] 
     while k < rec.count() {
         region r {
             let ints = alloc_slice[r](ssh.ints_len(), 0);
-            let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+            let bytes = alloc_slice[r](recorded_len(), byte_of(0));
             let server = alloc_slice[r](len(rec.server(k)) / 2, byte_of(0));
             let out = alloc_slice[r](8192, byte_of(0));
-            let sent = alloc_slice[r](1, 0);
+            let sent = alloc_slice[r](2, 0);
             support.unhex(rec.server(k), server);
             test.assert_eq(replay(ints, bytes, k, server, false, out, sent), wire.host_key_refused());
             test.assert(!ssh.exchanged(ints));
@@ -237,10 +266,10 @@ fn changed_reply_ends_with(k: int, offset: int, code: int) -> [] bool {
     var ok = false;
     region r {
         let ints = alloc_slice[r](ssh.ints_len(), 0);
-        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let bytes = alloc_slice[r](recorded_len(), byte_of(0));
         let server = alloc_slice[r](len(rec.server(k)) / 2, byte_of(0));
         let out = alloc_slice[r](8192, byte_of(0));
-        let sent = alloc_slice[r](1, 0);
+        let sent = alloc_slice[r](2, 0);
         support.unhex(rec.server(k), server);
         let at = reply_at(server);
         let n = wire.u32_at(server, at - 5) - int_of(server[at - 1]) - 1;
@@ -284,10 +313,10 @@ fn test_a_low_order_x25519_half_is_a_bad_key_share() -> [] int {
     while k < rec.count() {
         region r {
             let ints = alloc_slice[r](ssh.ints_len(), 0);
-            let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+            let bytes = alloc_slice[r](recorded_len(), byte_of(0));
             let server = alloc_slice[r](len(rec.server(k)) / 2, byte_of(0));
             let out = alloc_slice[r](8192, byte_of(0));
-            let sent = alloc_slice[r](1, 0);
+            let sent = alloc_slice[r](2, 0);
             support.unhex(rec.server(k), server);
             let at = reply_at(server);
             let theirs = 32 + 1088 * (rec.group(k) - 1);
@@ -391,6 +420,124 @@ fn test_generated_bytes_never_trap() -> [] int {
             test.assert(!wire.equal(ssh.refusal_tag(f), "unknown"));
             c = c + 1;
         }
+    }
+    return 0;
+}
+
+// The command: 1 to 256 bytes, once. A longer one ends the connection before anything of it is sent; while the
+// identification is not in, not even a DISCONNECT, since the server cannot read packets yet.
+fn test_the_command_is_refused_before_anything_is_sent() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let long = alloc_slice[r](257, byte_of('a'));
+        begin(ints, bytes, 1);
+        let queued = len(ssh.pending(ints, bytes));
+        test.assert_eq(ssh.command(ints, bytes, long), wire.command_too_long());
+        test.assert_eq(ssh.wants(ints), ssh.want_nothing());
+        test.assert_eq(len(ssh.pending(ints, bytes)), queued);
+        test.assert(wire.equal(ssh.refusal_tag(ssh.failure(ints)), "ssh-command-too-long"));
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.command(ints, bytes, long[0..256]), 0);
+        test.assert_eq(ssh.command(ints, bytes, "again"), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.command(ints, bytes, ""), wire.bad_start());
+        // Nothing of a session before one is open: input is not taken, and EOF waits.
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.command(ints, bytes, "cat"), 0);
+        test.assert_eq(ssh.write(ints, bytes, "input"), 0);
+        test.assert_eq(ssh.send_eof(ints, bytes), 0);
+        test.assert_eq(len(ssh.pending(ints, bytes)), queued);
+        test.assert_eq(ssh.exit_status(ints), -1);
+        test.assert(!ssh.authenticated(ints));
+        test.assert(!ssh.session_open(ints));
+    }
+    return 0;
+}
+
+// 4,000 connections put by hand where the login is under way or the session is open, in the clear, and fed packets of
+// the authentication and connection protocols with generated bodies: half with a body as it comes, half with channel
+// 0 first and a string after, of the length that fills the message half the time. None traps; data that waits is taken a generated amount at a
+// time, and input is written; each is still going or has ended with a refusal that has a tag.
+fn test_generated_login_and_session_messages_never_trap() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let junk = alloc_slice[r](1200, byte_of(0));
+        let state = alloc_slice[r](1, 0x6b8b4567);
+        // How many connections reached data that waits for the host, and an end by a channel's violation: the
+        // generated messages must reach the session's code, not only its first test.
+        var reached_data = 0;
+        var violations = 0;
+        var c = 0;
+        while c < 4000 {
+            begin(ints, bytes, 1);
+            ssh.command(ints, bytes, "generated");
+            ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+            // Past the identification and the exchange, as if the keys were none.
+            ints[slot.i_phase()] = slot.phase_auth();
+            ints[slot.i_kex()] = slot.kex_idle();
+            slot.set_flag(ints, slot.f_request_sent());
+            let stage = next(state) % 3;
+            if stage > 0 {
+                ints[slot.i_phase()] = slot.phase_open();
+                slot.set_flag(ints, slot.f_open_sent());
+            }
+            if stage > 1 {
+                slot.set_flag(ints, slot.f_channel_open());
+                ints[slot.i_local_window()] = 0x100000;
+                ints[slot.i_remote_window()] = next(state) % 5000;
+                ints[slot.i_remote_max()] = next(state) % 5000;
+                ssh.send_eof(ints, bytes);
+            }
+            var rounds = 1 + next(state) % 6;
+            while rounds > 0 && ssh.wants(ints) != ssh.want_nothing() {
+                if ssh.wants(ints) == ssh.want_data() {
+                    reached_data = reached_data + 1;
+                    ssh.consume(ints, bytes, next(state) % 50);
+                } else {
+                    // Padded to a multiple of 8, as a packet in the clear must be, so that it is opened.
+                    let body = next(state) % 600;
+                    let pad = 4 + (8 - (10 + body) % 8) % 8;
+                    let length = 1 + 1 + body + pad;
+                    var k = 0;
+                    while k < 6 + body + pad {
+                        junk[k] = byte_of(next(state) & 255);
+                        k = k + 1;
+                    }
+                    wire.put_u32(junk, 0, length);
+                    junk[4] = byte_of(pad);
+                    // A message of the channel's (91 to 100) half the time, else any of 50 to 100.
+                    if next(state) % 2 == 0 {
+                        junk[5] = byte_of(91 + next(state) % 10);
+                    } else {
+                        junk[5] = byte_of(50 + next(state) % 51);
+                    }
+                    if c % 2 == 1 && body >= 8 {
+                        wire.put_u32(junk, 6, 0);
+                        // A string that fills the message, half the time: the length CHANNEL_DATA must have.
+                        if next(state) % 2 == 0 {
+                            wire.put_u32(junk, 10, body - 8);
+                        } else {
+                            wire.put_u32(junk, 10, next(state) % (body + 4));
+                        }
+                    }
+                    ssh.feed(ints, bytes, junk[0..4 + length]);
+                }
+                ssh.write(ints, bytes, junk[0..next(state) % 100]);
+                ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+                rounds = rounds - 1;
+            }
+            let f = ssh.failure(ints);
+            test.assert(f <= 0);
+            test.assert(!wire.equal(ssh.refusal_tag(f), "unknown"));
+            if f == wire.channel_violation() {
+                violations = violations + 1;
+            }
+            c = c + 1;
+        }
+        test.assert(reached_data >= 30);
+        test.assert(violations >= 50);
     }
     return 0;
 }

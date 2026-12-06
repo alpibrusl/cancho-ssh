@@ -1,8 +1,9 @@
 # An SSH client with no system under it
 
-> **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slices 1 and 2
-> built** (section 11): the key exchange, both settings of the hybrid, the host's question and the service request,
-> judged by Dropbear's, asyncssh's and paramiko's servers here and OpenSSH's in CI; no login yet. Asked by the owner on 2026-12-05,
+> **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slices 1 to 3
+> built** (section 11): the key exchange, the host's question, the login with one Ed25519 key and one `exec` session,
+> judged by Dropbear's, asyncssh's and paramiko's servers here, OpenSSH's in CI and a lying server; re-keys this side
+> starts, `shell` and `pty-req` are slice 4's. Asked by the owner on 2026-12-05,
 > after the hybrid key exchange was seen on the real Pi 4 and the question was whether cancho-ssh has a client: it
 > has not ([`design.md`](design.md) section 10, "No client"). Claims are marked **[measured]** (run, with the command),
 > **[read]** (from a source named beside it), **[choice]** (a decision of this design, which a person may overturn) or
@@ -41,7 +42,7 @@ ssh.feed(ints, bytes, received);
 // ssh.wants(ints):
 //   want_input     read the network, feed
 //   want_host_key  is this the server I meant to reach?   ssh.host_key(ints, bytes); ssh.host_decide(ints, bytes, accept)
-//   want_data      the server wrote                       ssh.received(ints, bytes), ssh.stream(ints); ssh.consume(ints, bytes, n)
+//   want_data      the server wrote, or its banner        ssh.received(ints, bytes), ssh.stream(ints); ssh.consume(ints, bytes, n)
 //   want_nothing   over: ssh.failure(ints), ssh.exit_status(ints)
 // and ssh.write(ints, bytes, input) / ssh.send_eof(ints, bytes) speak for the session.
 ```
@@ -61,11 +62,11 @@ ssh.feed(ints, bytes, received);
 |---|---|---|
 | `want_input` | reads the network, calls `feed` | |
 | `want_host_key` | compares `host_key(ints, bytes)`, 32 bytes, with what it knows of that machine | `host_decide(ints, bytes, accept)` |
-| `want_data` | reads `received`, of `stream(ints)` 1 (output) or 2 (errors) | `consume(ints, bytes, n)` |
+| `want_data` | reads `received`, of `stream(ints)` 1 (output), 2 (errors) or 3 (the server's banner, section 5) | `consume(ints, bytes, n)` |
 | `want_nothing` | over: flush `pending`, close | `forget(ints, bytes)` |
 
-Level state, read when the host likes: `authenticated`, `session_open`, `exit_status` (-1 until the server sent one,
-then 0..255; 256 when the command ended by a signal, whose name is not kept), `peer_eof`, `banner` (section 5), `group`
+Level state, read when the host likes: `authenticated`, `session_open`, `command_granted`, `exit_status` (-1 until the
+server sent one, then 0..255; 256 when the command ended by a signal, whose name is not kept), `peer_eof`, `group`
 (which exchange was agreed: the hybrid, or `curve25519-sha256`, so a host can record it; the TLS client has the same,
 `tls.group`).
 
@@ -107,10 +108,14 @@ cancho-os moves its pin.
 `role_client()` 1), 127 `i_pq` (the setting), 128 `i_exit_status`, 129 `i_since_kex` (bytes either way since the
 last exchange, for section 4's re-key), and the AES-GCM contexts move from 128 to 130: `ints_len()` is 388, not 386.
 
-**Not placed yet** **[to see, slice 3]**: section 5 keeps a banner's first 256 bytes, and the 128 bytes above do
-not hold it. While a banner can come the command (`b_command`, 256 bytes) is still kept and the server's
-identification line (`b_vc`) is still wanted for the hash only until the first exchange ends; slice 3 decides
-where it goes, or keeps less, and says so here.
+**The banner is placed nowhere (slice 3)** **[choice]**: this said section 5 would keep a banner's first 256 bytes
+and asked where. Nowhere: a banner is given to the host as `stream_banner()` from the packet it came in, as channel
+data is, and the packet is done with once the host has consumed it, so the host sees all of it and the layout keeps
+none. **Corrected:** this also said the server's identification line (`b_vc`) is wanted "only until the first
+exchange ends"; it is wanted for the whole connection, since every exchange hash, a re-key's too, begins with both
+lines (RFC 4253 section 8) **[read]**. Slice 3 adds no place to `bytes`. In `ints` the stream of the bytes that wait
+is kept in 31, the server's count of sessions, which the client does not use (`i_stream`), and seven flags are the
+client's alone (`f_request_sent`, 8,192, to `f_exit_kept`, 524,288): `ints_len()` stays 388.
 
 ## 4. The protocol, from this side
 
@@ -168,8 +173,11 @@ after the names are agreed, so `offer` costs nothing against a server without th
 - `USERAUTH_SUCCESS` opens the connection protocol. `USERAUTH_FAILURE`, partial or not, is `ssh-auth-refused`:
   there is no second key and no other method **[choice]**.
 - A banner (`USERAUTH_BANNER`, 53) may come before either. RFC 4252 section 5.4 says a client should show it
-  **[read]**; showing is the host's, so the package keeps its first 256 bytes for `banner(ints, bytes)` and passes
-  the rest over **[choice]**. A host that shows it must treat it as text from the server: control bytes and all.
+  **[read]**; showing is the host's, so the package gives it to the host whole, as `want_data` of `stream_banner()`,
+  from the packet it came in (section 3) **[choice; corrected in slice 3, it said the first 256 bytes kept]**. A host
+  that shows it must treat it as text from the server: control bytes and all. `examples/ssh` writes it to standard
+  error with each byte that is not printable text shown as `?`. A banner after `USERAUTH_SUCCESS` is
+  `ssh-unexpected-message`.
 - The user name is at most 64 bytes, as the server keeps.
 
 ## 6. The session
@@ -185,6 +193,16 @@ after the names are agreed, so `offer` costs nothing against a server without th
 - **The end.** `send_eof` once the host has no more input. `exit-status` is kept; `exit-signal` is kept as 256. The
   server's `CHANNEL_CLOSE` is answered, then a DISCONNECT (by application), and the connection ends cleanly:
   `ended_cleanly(failure(ints))`, as on the server.
+- **As built (slice 3)** **[read]** (`src/channel_client.cho`): `exec` goes, wanting a reply, as soon as the channel is
+  confirmed and the host has given a command (`step`, after every packet and after `command` and `send_eof`), and EOF
+  after it once the host asked for one; `write` takes nothing until `exec` went. Data before `exec` went, empty data,
+  and extended data of a kind other than 1 are counted against the window and dropped. A status is a byte to a shell:
+  `exit-status` keeps the low 8 bits of the four the message carries. A second `exit-status` or `exit-signal` is
+  `ssh-channel-violation`; any other request from the server is not granted, and answered `CHANNEL_FAILURE` when it
+  wants an answer. The window this side offers is the server's 1 MiB, raised by what was consumed once that is half
+  of it, so **data past it is refused but no test reaches it**, as on the server: the host consumes a packet before
+  the next is opened, so the window is raised before a server could run it out. `ssh-command-too-long` ends the
+  connection at `command`; an empty command or a second one is `ssh-bad-start`.
 
 ## 7. Refusals
 
@@ -252,7 +270,7 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 |---|---|---|---|
 | 1 | The layout's 128 bytes and four places; `kex`'s five functions made public; the new refusal codes. The server unchanged in behaviour | `src/slot.cho`, `kex.cho`, `wire.cho` | the whole gate as it is, mutants included: the server's 34 still caught |
 | 2 | The exchange: identification, `KEXINIT`, the share and the reply, the host key's question, `NEWKEYS`, both ciphers, strict key exchange | `src/kex_client.cho`, `src/client.cho` | `tests` with a recorded OpenSSH exchange; the lying server's exchange cases. **Built**: below |
-| 3 | The login and one `exec` session with exit status and standard error | `src/auth_client.cho`, `src/channel_client.cho`, `examples/ssh` | `interop` against the four servers; the lying server's other cases |
+| 3 | The login and one `exec` session with exit status and standard error | `src/auth_client.cho`, `src/channel_client.cho`, `examples/ssh` | `interop` against the four servers; the lying server's other cases. **Built**: below |
 | 4 | Re-keying both ways; `shell` and `pty-req`; the setting | | 6,000 lines across re-keys each way; `require` against a server without the hybrid |
 | 5 | The bare build and its run under qemu; the mutants | `tests/probes/`, `scripts/` | stages `bare` and `run`; every client mutant caught |
 | 6 | cancho-os's program, from its own design (section 9) | cancho-os | its own suite, in QEMU, then the board |
@@ -292,6 +310,54 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 - A host key blob of another algorithm, or of the wrong length, is `ssh-decode`; the client's first KEXINIT, at 338
   bytes with the hybrid offered, did not fit the 320 bytes the server's has: found by the first run, before any test.
 - Nine mutants of the client's checks, each caught (`scripts/mutants.py`, the names that begin `client:`).
+
+**Slice 3, as built** **[measured]**, with the compiler of `cancho.toml`'s pin:
+
+- `src/auth_client.cho` (117 lines: the signed request at once, failure, success, the banner), `src/channel_client.cho`
+  (262: the channel, `exec`, data, the exit status, the end), `src/client.cho` at 634, and `examples/ssh` (448), which
+  now runs a command: its output to standard output, its errors to standard error, its status as the exit status, and
+  255 for anything of its own, as OpenSSH's `ssh`. `--input FILE` is the command's input (1 MiB at most), else none,
+  as `ssh -n`; with no command it logs in and disconnects.
+- **The judges log the client in and run commands.** `scripts/servers.py` gives each server the test's user key and a
+  banner. OpenSSH's, asyncssh's and paramiko's read the key from a file of the test's. Dropbear (2022.83 here) reads
+  it only from the home directory of the user it runs as and has no option to say another: it is run in a mount
+  namespace of its own with a directory of the test's bound over that home, which takes root and a container that
+  lets root make one, so no file outside the test's directory is written. Without that, its rows are the exchange
+  alone and the skip is said; CI's container is given the capability and `CLIENT_NEED_LOGINS=1` makes a skip a
+  failure there.
+- `scripts/client_interop.py`: 46 checks here, 6 s with the build. Under each setting, each server logs in and runs
+  `echo hello`; and with each as it comes: output and errors kept apart with status 3, the banner shown with its control byte as `?`,
+  2.7 MB of output and 2.7 MB of errors (past the 1 MiB window this side offers), 700 KB of input through `cat` (past
+  the server's window; Dropbear's is 24 KiB), no input and its end seen, a command ended by a signal, a command of
+  256 bytes, a user key the server does not know (`ssh-auth-refused`), and the host key checks of slice 2.
+- **Two faults found were the test servers', not the client's.** asyncssh's `redirect` of a subprocess's pipes failed
+  one run in three ("read() called while another coroutine is already waiting"); paramiko closed a channel nobody held
+  when the collector came round, before the command's output, one run in two. `pyserver.py` copies the pipes itself
+  and keeps its channels; both then passed every run.
+- `scripts/client_hostile.py`: 60 cases, 25 of them the login's and the session's: the login refused (and refused
+  partly), `USERAUTH_SUCCESS` before the service is accepted, `PK_OK` to no query, a banner after the login, banners of
+  3,000 bytes and of control bytes, data before the channel is open, the channel refused, confirmed for another
+  channel or twice, `exec` refused, output for a channel that is not open, `exit-status` twice, a global and a channel
+  request that want answers (answered `REQUEST_FAILURE` and `CHANNEL_FAILURE`), `IGNORE` and `DEBUG` in the session,
+  extended data of another kind, a `KEXINIT` in the middle of the login and of the output under each cipher and each
+  exchange (answered), a re-key by another host key (`ssh-host-key-refused`), an exit by a signal, and no exit status.
+  The lying server checks the login's signature over the session identifier itself, with `cryptography`.
+- **One expectation of the lying server was wrong, and the client right**: under strict key exchange the sequence
+  numbers go back to 0 after every `NEWKEYS` for the rest of the connection, not only the first (OpenSSH's
+  `PROTOCOL`, "This behaviour persists for the duration of the connection") **[read]**. `minisshd.py` reset them only
+  at the first, so its re-keys under ChaCha20-Poly1305 failed at the client with `ssh-packet-too-large`; under AES-GCM,
+  which does not use the number, they passed. Corrected there.
+- `tests/recorded.cho` was made again (`scripts/record.py`): four connections, each a login and `echo hello`, one with
+  a banner, with the user key and entropy fixed; replayed byte for byte, with `hello` on the output, status 0 and a
+  clean end. **The client says its largest packet in `CHANNEL_OPEN`**, from its buffer's size, so the recordings are
+  made with buffers for 16 KiB packets (`--packet 16384`): a buffer for `packet_max()` is 71 KB, and a test's region
+  gives no slice over 64 KiB (the replay trapped there). `client_test.cho` has 11 tests, 4.7 s: also the command's
+  refusals, and 4,000 connections put by hand in the login or the session, fed generated messages of the
+  authentication and connection protocols in the clear; none traps, and the test counts that the generated bytes
+  reach data handed to the host (more than 30 times; the generator's seed is fixed) and a channel's violation (more
+  than 50), so that it is seen to reach the session's code and not only its first test.
+- Thirteen mutants of slice 3's checks, each caught, and the nine of slice 2 still caught (`scripts/mutants.py`, the
+  names that begin `client:` and `example:`).
 
 About 1,200 lines of cancho for slices 1 to 4, by the server's measure (its `kex.cho`, `auth.cho`, `channel.cho` and
 `server.cho` are 1,543 lines **[measured]**, `wc -l src/*.cho` at `6357f22`), and less, since the client has fewer

@@ -63,6 +63,20 @@ MUTANTS = [
     ("client: it writes with the server's letters", "src/kex_client.cho", "'A', 'C', ints[slot.i_next_write_cipher()]", "'B', 'D', ints[slot.i_next_write_cipher()]", UNIT),
     ("client: a seventeenth line before the identification is passed over", "src/client.cho", "if ints[slot.i_tries()] >= lines_most() {", "if ints[slot.i_tries()] >= lines_most() + 1 {", UNIT),
     ("client: the host key is not kept for the host to see", "src/kex_client.cho", "            copy_into(bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32], host);\n", "", "client_interop.py"),
+    # The client's, from slice 3: the login and the session.
+    ("client: the login's signature is not over the session identifier", "src/auth_client.cho", "let q = wire.put_string(signed, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);", "let q = wire.put_string(signed, 0, bytes[slot.b_cookie()..slot.b_cookie() + 32]);", "client_hostile.py"),
+    ("client: a USERAUTH_FAILURE is passed over", "src/auth_client.cho", "        return wire.unexpected_message();\n    }\n    return wire.auth_refused();", "        return wire.unexpected_message();\n    }\n    return 0;", "client_hostile.py"),
+    ("client: channel data is taken before the channel is open", "src/channel_client.cho", "    if n < 5 || !slot.has(ints, slot.f_channel_open()) {", "    if n < 5 {", "client_hostile.py"),
+    ("client: exec is sent before the channel is confirmed", "src/channel_client.cho", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !slot.has(ints, slot.f_close_sent());", "client_hostile.py"),
+    ("client: exec's refusal is not obeyed", "src/channel_client.cho", "    if !granted {\n        return wire.channel_refused();\n    }\n", "", "client_hostile.py"),
+    ("client: a second exit status is taken", "src/channel_client.cho", "        if slot.has(ints, slot.f_exit_kept()) {\n            return wire.channel_violation();\n        }\n", "", "client_hostile.py"),
+    ("client: a channel request that wants an answer is not answered", "src/channel_client.cho", "    return send_numbers(ints, bytes, wire.msg_channel_failure());", "    return 0;", "client_hostile.py"),
+    ("client: the server's CLOSE is not answered", "src/channel_client.cho", "        let sent = send_numbers(ints, bytes, wire.msg_channel_close());", "        let sent = 0;", "client_hostile.py"),
+    ("client: EOF is never sent", "src/channel_client.cho", "    if slot.has(ints, slot.f_eof_wanted()) && slot.has(ints, slot.f_exec_sent())", "    if slot.has(ints, slot.f_eof_wanted()) && slot.has(ints, slot.f_exec_sent()) && false", "client_hostile.py"),
+    ("client: the server's window is never raised", "src/channel_client.cho", "    if ints[slot.i_stream()] != slot.stream_banner() {\n        ints[slot.i_window_owed()] = ints[slot.i_window_owed()] + took;\n    }\n", "", "client_interop.py"),
+    ("client: errors are given as output", "src/channel_client.cho", "        stream = slot.stream_errors();\n        if wire.u32_at", "        stream = slot.stream_output();\n        if wire.u32_at", "client_interop.py"),
+    ("client: the command is longer than it may be", "src/client.cho", "    if len(text) > slot.command_cap() {", "    if len(text) > slot.command_cap() + 1000 {", UNIT),
+    ("example: a banner's control bytes reach the terminal", "examples/ssh/ssh.cho", "                    clean[k] = byte_of('?');", "                    clean[k] = byte_of(c);", "client_hostile.py"),
 ]
 
 

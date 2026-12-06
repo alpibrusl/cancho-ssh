@@ -4,10 +4,16 @@ installed, OpenSSH's `sshd`, each started on a free port of 127.0.0.1 with an Ed
     with Dropbear(dir) as s:      # or Asyncssh(dir, kex=..., ciphers=...), Paramiko(dir, ...), Openssh(dir)
         s.port, s.host_public (32 bytes), s.known_hosts (a file naming it), s.name
 
-None of them is this package's code. A server that is not installed raises `Missing`. They are started as the user
-running the test, with no system files: nothing here needs root.
+None of them is this package's code. A server that is not installed raises `Missing`. Given `user_public` (32 bytes),
+a server lets that key log in as `s.user` and run commands by the shell; given `banner` (bytes), it sends it before
+the login. `s.logins` is False where it cannot: Dropbear reads the key from the home directory of the user it runs
+as, so it is run in a mount namespace of its own with a directory of the test's bound over that home, which needs
+root and a container that lets root make one (CI's is given the capability); else it is started for the key exchange
+only. Nothing else needs root, and no
+file outside the test's directory is written.
 """
 import os
+import pwd
 import shutil
 import socket
 import subprocess
@@ -66,11 +72,26 @@ def wait_port(port, process, log, timeout=10):
 class Base:
     name = "?"
 
-    def __init__(self, workdir=None):
+    def __init__(self, workdir=None, user_public=None, banner=None):
         self.own_dir = workdir is None
         self.dir = workdir or tempfile.mkdtemp(prefix="cancho-ssh-server-")
         self.port = free_port()
         self.process = None
+        self.user_public = user_public
+        self.banner = banner
+        self.user = pwd.getpwuid(os.geteuid()).pw_name
+        self.logins = user_public is not None
+
+    def write_file(self, name, data):
+        path = os.path.join(self.dir, self.name + "." + name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def authorized(self):
+        """An `authorized_keys` file with the user's key, or with none."""
+        line = (key_line(self.user_public) + "\n").encode() if self.user_public else b""
+        return self.write_file("authorized_keys", line)
 
     def log(self):
         try:
@@ -102,8 +123,15 @@ class Base:
             shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def can_unshare():
+    """Can this process make a mount namespace of its own? Root can, unless a container took the capability away."""
+    if os.geteuid() != 0 or not shutil.which("unshare"):
+        return False
+    return subprocess.run(["unshare", "-m", "true"], capture_output=True).returncode == 0
+
+
 class Dropbear(Base):
-    """Dropbear's server: `curve25519-sha256`, ChaCha20-Poly1305 and AES-GCM in 2022.83, no hybrid."""
+    """Dropbear's server: `curve25519-sha256`, ChaCha20-Poly1305 and AES-GCM in 2022.83, the hybrid too in 2025.89."""
     name = "dropbear"
 
     def __enter__(self):
@@ -116,14 +144,30 @@ class Dropbear(Base):
         line = [l for l in out.splitlines() if l.startswith("ssh-ed25519 ")][0]
         self.host_public = base64.b64decode(line.split()[1])[19:51]
         # -F foreground, -E log to standard error, -s no passwords, -p the address.
-        return self.start(["dropbear", "-F", "-E", "-s", "-r", key, "-p", "127.0.0.1:%d" % self.port, "-P", os.path.join(self.dir, "dropbear.pid")])
+        cmd = ["dropbear", "-F", "-E", "-s", "-r", key, "-p", "127.0.0.1:%d" % self.port, "-P", os.path.join(self.dir, "dropbear.pid")]
+        if self.banner is not None:
+            cmd += ["-b", self.write_file("banner", self.banner)]
+        if self.logins and can_unshare():
+            # A home of the test's, with the key in `.ssh/authorized_keys`, bound over root's in a mount namespace that
+            # only this server and its sessions see.
+            home = os.path.join(self.dir, "dropbear_home")
+            os.makedirs(os.path.join(home, ".ssh"), exist_ok=True)
+            shutil.copy(self.authorized(), os.path.join(home, ".ssh", "authorized_keys"))
+            os.chmod(os.path.join(home, ".ssh"), 0o700)
+            os.chmod(os.path.join(home, ".ssh", "authorized_keys"), 0o600)
+            real = pwd.getpwuid(0).pw_dir
+            cmd = ["unshare", "-m", "--propagation", "private", "sh", "-c", 'mount --bind "$1" "$2" && shift 2 && exec "$@"',
+                   "sh", home, real] + cmd
+        else:
+            self.logins = False
+        return self.start(cmd)
 
 
 class Python(Base):
     """asyncssh's or paramiko's server, run by `scripts/pyserver.py` in a process of its own."""
 
-    def __init__(self, workdir=None, kex=None, ciphers=None):
-        Base.__init__(self, workdir)
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None):
+        Base.__init__(self, workdir, user_public, banner)
         self.kex = kex
         self.ciphers = ciphers
 
@@ -135,7 +179,9 @@ class Python(Base):
         key = os.path.join(self.dir, self.name + "_host_key")
         self.host_public = ed25519_key(key)
         cmd = [sys.executable, os.path.join(HERE, "pyserver.py"), self.module, str(self.port), key]
-        cmd += ["--kex", self.kex or "", "--ciphers", self.ciphers or ""]
+        cmd += ["--kex", self.kex or "", "--ciphers", self.ciphers or "", "--authorized", self.authorized()]
+        if self.banner is not None:
+            cmd += ["--banner", self.write_file("banner", self.banner)]
         return self.start(cmd)
 
 
@@ -154,8 +200,8 @@ class Openssh(Base):
     without `sshd` (where `openssh-server` is not installed)."""
     name = "openssh"
 
-    def __init__(self, workdir=None, kex=None, ciphers=None):
-        Base.__init__(self, workdir)
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None):
+        Base.__init__(self, workdir, user_public, banner)
         self.kex = kex
         self.ciphers = ciphers
 
@@ -168,14 +214,15 @@ class Openssh(Base):
         config = os.path.join(self.dir, "sshd_config")
         lines = ["HostKey " + key, "ListenAddress 127.0.0.1", "Port %d" % self.port, "PidFile none", "UsePAM no",
                  "StrictModes no", "PasswordAuthentication no", "KbdInteractiveAuthentication no",
-                 "AuthorizedKeysFile " + os.path.join(self.dir, "authorized_keys"), "LogLevel DEBUG1"]
+                 "AuthorizedKeysFile " + self.authorized(), "LogLevel DEBUG1"]
+        if self.banner is not None:
+            lines.append("Banner " + self.write_file("banner", self.banner))
         if self.kex:
             lines.append("KexAlgorithms " + self.kex)
         if self.ciphers:
             lines.append("Ciphers " + self.ciphers)
         with open(config, "w") as f:
             f.write("\n".join(lines) + "\n")
-        open(os.path.join(self.dir, "authorized_keys"), "w").close()
         # sshd wants its own path absolute and a privilege separation directory that exists.
         os.makedirs("/run/sshd", exist_ok=True) if os.geteuid() == 0 else None
         return self.start([sshd, "-D", "-e", "-f", config])

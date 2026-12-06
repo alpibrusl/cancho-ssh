@@ -1,0 +1,262 @@
+edition 7;
+module ssh_channel_client;
+import ssh_channel as channel;
+import ssh_slot as slot;
+import ssh_wire as wire;
+
+// `ssh_channel_client` -- the connection protocol (RFC 4254) from the client's side (`docs/client.md` section 6): one
+// `session` channel, opened by this side once the login succeeds, `exec` with the host's command once it is open, the
+// server's output and errors given to the host under the window this side offered, EOF when the host has no more
+// input, and the end: the exit status kept, the server's CLOSE answered with this side's, then DISCONNECT. This side's
+// channel number is 0, as the server's is; the window and its raising, the server's window, writing and the global
+// requests are `ssh_channel`'s code, which reads the same from either side.
+
+// The most channel data one packet carries from the server: what is said in CHANNEL_OPEN.
+fn data_max[&i](ints: &i [int]) -> [] int {
+    return slot.cap(ints) - 64;
+}
+
+fn can_send[&i](ints: &i [int]) -> [] bool {
+    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());
+}
+
+// Is the message of `n` bytes at `at` for the channel that is open? Every channel message begins with its number.
+fn for_open_channel[&i, &b](ints: &i [int], bytes: &b [byte], at: int, n: int) -> [] bool {
+    if n < 5 || !slot.has(ints, slot.f_channel_open()) {
+        return false;
+    }
+    return wire.u32_at(bytes, at + 1) == 0;
+}
+
+fn send_numbers[&i, &b](ints: &!i [int], bytes: &!b [byte], kind: int) -> [] int {
+    var sent = 0;
+    region r {
+        let m = alloc_slice[r](8, byte_of(0));
+        var p = wire.put_byte(m, 0, kind);
+        p = wire.put_u32(m, p, ints[slot.i_remote_id()]);
+        sent = slot.queue_packet(ints, bytes, m[0..p]);
+    }
+    return sent;
+}
+
+// CHANNEL_OPEN for a `session`, as soon as the login succeeds.
+pub fn send_open[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    var sent = 0;
+    region r {
+        let m = alloc_slice[r](32, byte_of(0));
+        var p = wire.put_byte(m, 0, wire.msg_channel_open());
+        p = wire.put_string(m, p, "session");
+        p = wire.put_u32(m, p, 0);
+        p = wire.put_u32(m, p, channel.window());
+        p = wire.put_u32(m, p, data_max(ints));
+        sent = slot.queue_packet(ints, bytes, m[0..p]);
+    }
+    if sent < 0 {
+        return sent;
+    }
+    slot.set_flag(ints, slot.f_open_sent());
+    return 0;
+}
+
+// What waits to be sent and now can be: `exec` once the channel is open and the host gave a command, then EOF once
+// `exec` went and the host has no more input. Called after every packet, and by the host's calls that change either.
+pub fn step[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if !can_send(ints) {
+        return 0;
+    }
+    let cl = ints[slot.i_command_len()];
+    if cl > 0 && !slot.has(ints, slot.f_exec_sent()) && slot.out_free(ints) >= cl + 128 {
+        var sent = 0;
+        region r {
+            let m = alloc_slice[r](32 + slot.command_cap(), byte_of(0));
+            var p = wire.put_byte(m, 0, wire.msg_channel_request());
+            p = wire.put_u32(m, p, ints[slot.i_remote_id()]);
+            p = wire.put_string(m, p, "exec");
+            p = wire.put_byte(m, p, 1);
+            p = wire.put_string(m, p, bytes[slot.b_command()..slot.b_command() + cl]);
+            sent = slot.queue_packet(ints, bytes, m[0..p]);
+        }
+        if sent < 0 {
+            return sent;
+        }
+        slot.set_flag(ints, slot.f_exec_sent());
+        ints[slot.i_session()] = channel.session_command();
+    }
+    if slot.has(ints, slot.f_eof_wanted()) && slot.has(ints, slot.f_exec_sent()) && !slot.has(ints, slot.f_eof_sent()) && slot.out_free(ints) >= 64 {
+        let sent = send_numbers(ints, bytes, wire.msg_channel_eof());
+        if sent < 0 {
+            return sent;
+        }
+        slot.set_flag(ints, slot.f_eof_sent());
+    }
+    return 0;
+}
+
+// CHANNEL_OPEN_CONFIRMATION, the payload of `n` bytes at `at`: the server's number for the channel, its window and its
+// largest packet.
+pub fn on_confirmation[&i, &b](ints: &!i [int], bytes: &b [byte], at: int, n: int) -> [] int {
+    if !slot.has(ints, slot.f_open_sent()) || slot.has(ints, slot.f_channel_open()) {
+        return wire.unexpected_message();
+    }
+    if n != 17 {
+        return wire.decode();
+    }
+    if wire.u32_at(bytes, at + 1) != 0 {
+        return wire.channel_violation();
+    }
+    ints[slot.i_remote_id()] = wire.u32_at(bytes, at + 5);
+    ints[slot.i_remote_window()] = wire.u32_at(bytes, at + 9);
+    ints[slot.i_remote_max()] = wire.u32_at(bytes, at + 13);
+    ints[slot.i_local_window()] = channel.window();
+    ints[slot.i_window_owed()] = 0;
+    slot.set_flag(ints, slot.f_channel_open());
+    return 0;
+}
+
+// CHANNEL_OPEN_FAILURE: the server will not open a session.
+pub fn on_open_failure[&i](ints: &i [int]) -> [] int {
+    if !slot.has(ints, slot.f_open_sent()) || slot.has(ints, slot.f_channel_open()) {
+        return wire.unexpected_message();
+    }
+    return wire.channel_refused();
+}
+
+// CHANNEL_SUCCESS or CHANNEL_FAILURE, of `n` bytes at `at`: the answer to `exec`, the one request that wants one.
+pub fn on_answer[&i, &b](ints: &!i [int], bytes: &b [byte], at: int, n: int, granted: bool) -> [] int {
+    if !for_open_channel(ints, bytes, at, n) {
+        return wire.channel_violation();
+    }
+    if n != 5 {
+        return wire.decode();
+    }
+    if !slot.has(ints, slot.f_exec_sent()) || slot.has(ints, slot.f_exec_granted()) {
+        return wire.unexpected_message();
+    }
+    if !granted {
+        return wire.channel_refused();
+    }
+    slot.set_flag(ints, slot.f_exec_granted());
+    return 0;
+}
+
+// CHANNEL_REQUEST from the server, the payload of `n` bytes at `at`. `exit-status` is kept, an exit signal kept as
+// 256, each only once; any other request is not granted, and one that wants an answer gets CHANNEL_FAILURE.
+pub fn on_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    if !for_open_channel(ints, bytes, at, n) {
+        return wire.channel_violation();
+    }
+    let tl = wire.string_len(bytes[at..at + n], 5);
+    if tl < 0 || 9 + tl + 1 > n {
+        return wire.decode();
+    }
+    let reply = int_of(bytes[at + 9 + tl]) != 0;
+    let rest = 9 + tl + 1;
+    let name = bytes[at + 9..at + 9 + tl];
+    if wire.equal(name, "exit-status") || wire.equal(name, "exit-signal") {
+        let status = wire.equal(name, "exit-status");
+        if status && rest + 4 != n {
+            return wire.decode();
+        }
+        if !status && wire.string_len(bytes[at..at + n], rest) < 0 {
+            return wire.decode();
+        }
+        if slot.has(ints, slot.f_exit_kept()) {
+            return wire.channel_violation();
+        }
+        slot.set_flag(ints, slot.f_exit_kept());
+        if status {
+            // A status is a byte to a shell; the four bytes of the message are kept as the low one, as `$?` would.
+            ints[slot.i_exit_status()] = wire.u32_at(bytes, at + rest) & 255;
+        } else {
+            ints[slot.i_exit_status()] = 256;
+        }
+        return 0;
+    }
+    if !reply || slot.has(ints, slot.f_close_sent()) {
+        return 0;
+    }
+    return send_numbers(ints, bytes, wire.msg_channel_failure());
+}
+
+// CHANNEL_DATA or CHANNEL_EXTENDED_DATA, the payload of `n` bytes at `at`. 0: counted against the window and dropped
+// (empty, before `exec` went, or extended data of a kind other than standard error). 1: it waits for the host, as
+// `stream_output` or `stream_errors`.
+pub fn on_data[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int, extended: bool) -> [] int {
+    if !for_open_channel(ints, bytes, at, n) {
+        return wire.channel_violation();
+    }
+    var p = 5;
+    if extended {
+        p = 9;
+        if n < 9 {
+            return wire.decode();
+        }
+    }
+    let dl = wire.string_len(bytes[at..at + n], p);
+    if dl < 0 || p + 4 + dl != n {
+        return wire.decode();
+    }
+    if dl > ints[slot.i_local_window()] {
+        return wire.channel_violation();
+    }
+    ints[slot.i_local_window()] = ints[slot.i_local_window()] - dl;
+    var stream = slot.stream_output();
+    if extended {
+        stream = slot.stream_errors();
+        if wire.u32_at(bytes, at + 5) != 1 {
+            stream = 0;
+        }
+    }
+    if dl == 0 || stream == 0 || !slot.has(ints, slot.f_exec_sent()) {
+        ints[slot.i_window_owed()] = ints[slot.i_window_owed()] + dl;
+        return 0;
+    }
+    ints[slot.i_data_at()] = 5 + p + 4;
+    ints[slot.i_data_len()] = dl;
+    ints[slot.i_stream()] = stream;
+    ints[slot.i_want()] = slot.want_data();
+    return 1;
+}
+
+// The host took `n` of the bytes that wait. When none are left the packet is done with, and the server's window is
+// raised by what was taken (not for a banner, which is not channel data).
+pub fn consume[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int {
+    var took = n;
+    if took > ints[slot.i_data_len()] {
+        took = ints[slot.i_data_len()];
+    }
+    if took < 0 {
+        took = 0;
+    }
+    ints[slot.i_data_at()] = ints[slot.i_data_at()] + took;
+    ints[slot.i_data_len()] = ints[slot.i_data_len()] - took;
+    if ints[slot.i_stream()] != slot.stream_banner() {
+        ints[slot.i_window_owed()] = ints[slot.i_window_owed()] + took;
+    }
+    if ints[slot.i_data_len()] == 0 {
+        ints[slot.i_data_at()] = 0;
+        ints[slot.i_stream()] = 0;
+        ints[slot.i_want()] = slot.want_input();
+        slot.done(ints, bytes);
+    }
+    return channel.adjust(ints, bytes);
+}
+
+// CHANNEL_CLOSE: answered with this side's, and the connection is over: `host_closed`, which ends it with DISCONNECT
+// by application, as `ssh` does when the session it ran ends.
+pub fn on_close[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    if !for_open_channel(ints, bytes, at, n) {
+        return wire.channel_violation();
+    }
+    if n != 5 {
+        return wire.decode();
+    }
+    if !slot.has(ints, slot.f_close_sent()) {
+        let sent = send_numbers(ints, bytes, wire.msg_channel_close());
+        if sent < 0 {
+            return sent;
+        }
+        slot.set_flag(ints, slot.f_close_sent());
+    }
+    return wire.host_closed();
+}

@@ -5,18 +5,25 @@ edition 9;
 // not a replacement for OpenSSH's `ssh` (section 1).
 //
 //     ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE]
+//         [--input FILE] [--packet N] [--] [command ...]
 //
-// Slice 2 (`docs/client.md` section 11): it does the key exchange, asks `<known-hosts-file>` about the server's key,
-// prints the exchange agreed and disconnects. Logging in and running a command are slice 3's.
+// Slice 3 (`docs/client.md` section 11): it does the key exchange, asks `<known-hosts-file>` about the server's key,
+// logs in as `<user>` with the key, runs the command (its words joined by spaces, as `ssh` does), writes its output to
+// standard output and its errors to standard error, and exits with its status. Its input is `--input FILE`, sent and
+// then ended, or nothing (as `ssh -n`). With no command it logs in and disconnects: a shell is slice 4's. What it says
+// itself (the host key, the exchange, a refusal) goes to standard error after `ssh: `, and the server's banner there
+// too, with every byte that is not printable text shown as `?`.
 //
 // `<address>` is an IPv4 literal. `<known-hosts-file>` is OpenSSH's `known_hosts`, plain names and Ed25519 keys only
 // (`ssh_known`): a server whose key is not listed under its name is refused, never added. `<user-key-file>` is the 32
 // bytes of an Ed25519 seed, as `examples/sshd` takes its host key. The 32 bytes of entropy come from `/dev/urandom`;
 // `--entropy FILE` takes them from a file instead, for the recorded tests only (`scripts/record.py`): the same entropy
-// twice is the same secrets twice, which is no security at all.
+// twice is the same secrets twice, which is no security at all. `--packet N` sizes the buffers for packets of N bytes
+// (`ssh_client.packet_min()` to `packet_max()`, the default): the recordings use 16384, which a test's region holds.
 //
-// Exit status: 0 the exchange was done, 1 the connection was refused or ended (the reason on standard error), 2 a
-// usage error, 3 the server could not be reached, 5 a file cannot be read.
+// Exit status: the command's, 0 to 255; with no command, 0 once logged in; 255 for anything else, as `ssh`: a refusal
+// (its tag on standard error), a server that cannot be reached, a file that cannot be read, a usage error, a command
+// that ended by a signal or without a status.
 
 import std.bytes;
 import std.ed25519;
@@ -80,18 +87,61 @@ fn listed[&l, &k](list: &l [byte], count: int, key: &k [byte]) -> [] bool {
     return found;
 }
 
-// One connection, from the first byte to the last: answers why it ended (`ssh.refusal_tag`), 0 if the exchange was
-// done, or 1 if the socket ended first. `ints` and `bytes` were started (`ssh.start`).
-fn exchange[&i, &c, &n, &b, &l, &q](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte]) -> [io_write, err_write, conn_read, conn_write] int {
+// The server's banner to standard error, each byte that is not printable text or a line end shown as `?`: it is the
+// server's text, and a terminal must not take its control bytes as orders.
+fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
+    region r {
+        let clean = alloc_slice[r](256, byte_of(0));
+        var at = 0;
+        while at < len(text) {
+            var n = len(text) - at;
+            if n > 256 {
+                n = 256;
+            }
+            var k = 0;
+            while k < n {
+                let c = int_of(text[at + k]);
+                if c >= 32 && c < 127 || c == '\n' || c == '\t' {
+                    clean[k] = byte_of(c);
+                } else {
+                    clean[k] = byte_of('?');
+                }
+                k = k + 1;
+            }
+            io.error_all(io, clean[0..n]);
+            at = at + n;
+        }
+    }
+    return 0;
+}
+
+// One connection, from the first byte to the last: answers why it ended (a refusal, `ssh.refusal_tag`), 0 if it ended
+// the ordinary way, or 1 if the socket ended first. `ints` and `bytes` were started (`ssh.start`), and the command
+// given; `input` is what to send it, then EOF.
+fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool) -> [io_write, err_write, conn_read, conn_write] int {
     var going = true;
-    var done = false;
+    var exchanged = false;
     var socket_ended = false;
+    var eof = false;
+    var written = 0;
     // What was read from the socket and not yet taken: `inq[from..to]`.
     var from = 0;
     var to = 0;
     region r {
         let line = alloc_slice[r](96, byte_of(0));
         while going {
+            if has_command && !eof {
+                if written < len(input) {
+                    let took = ssh.write(ints, bytes, input[written..len(input)]);
+                    if took > 0 {
+                        written = written + took;
+                    }
+                }
+                if written == len(input) {
+                    ssh.send_eof(ints, bytes);
+                    eof = true;
+                }
+            }
             var flushing = true;
             while flushing {
                 let out = ssh.pending(ints, bytes);
@@ -113,35 +163,48 @@ fn exchange[&i, &c, &n, &b, &l, &q](io: &!i Io, conn: &!c Conn, ints: &!n [int],
                 }
             }
             let want = ssh.wants(ints);
+            if ssh.exchanged(ints) && !exchanged {
+                exchanged = true;
+                io.error_all(io, "ssh: exchanged ");
+                if ssh.group(ints) == 2 {
+                    io.error_all(io, "mlkem768x25519-sha256\n");
+                } else {
+                    io.error_all(io, "curve25519-sha256\n");
+                }
+            }
             if !going || want == ssh.want_nothing() {
                 going = false;
             } else if want == ssh.want_host_key() {
                 let key = ssh.host_key(ints, bytes);
-                io.write_all(io, "host key ");
-                io.write_all(io, line[0..keys.line_of(key, line)]);
-                io.newline(io);
+                io.error_all(io, "ssh: host key ");
+                io.error_all(io, line[0..keys.line_of(key, line)]);
+                io.error_all(io, "\n");
                 let accept = listed(list, count, key);
                 if !accept {
                     io.error_all(io, "ssh: this key is not in the known hosts file under this server's name\n");
                 }
                 ssh.host_decide(ints, bytes, accept);
-            } else if ssh.exchanged(ints) && !done {
-                done = true;
-                io.write_all(io, "exchanged ");
-                if ssh.group(ints) == 2 {
-                    io.write_all(io, "mlkem768x25519-sha256");
+            } else if want == ssh.want_data() {
+                let data = ssh.received(ints, bytes);
+                let stream = ssh.stream(ints);
+                if stream == ssh.stream_output() {
+                    io.write_all(io, data);
+                } else if stream == ssh.stream_errors() {
+                    io.error_all(io, data);
                 } else {
-                    io.write_all(io, "curve25519-sha256");
+                    show_banner(io, data);
                 }
-                io.newline(io);
+                ssh.consume(ints, bytes, len(data));
+            } else if !has_command && ssh.authenticated(ints) {
+                io.error_all(io, "ssh: logged in\n");
                 ssh.disconnect(ints, bytes);
             } else if from < to {
                 let took = ssh.feed(ints, bytes, inq[from..to]);
                 if took > 0 {
                     from = from + took;
                 } else if took == 0 && ssh.wants(ints) == ssh.want_input() && len(ssh.pending(ints, bytes)) == 0 {
-                    // Nothing taken, nothing to send, nothing asked: a packet larger than the buffer. Not reached while
-                    // the buffer is `packet_max()`, which `next_packet` refuses past.
+                    // Nothing taken, nothing to send, nothing asked: a packet larger than the buffer. Not reached:
+                    // `next_packet` refuses a packet longer than the buffer as soon as its length is read.
                     going = false;
                 }
                 if from == to {
@@ -168,43 +231,49 @@ fn exchange[&i, &c, &n, &b, &l, &q](io: &!i Io, conn: &!c Conn, ints: &!n [int],
             }
         }
     }
-    if done && (ssh.failure(ints) == 0 || ssh.ended_cleanly(ssh.failure(ints))) {
-        return 0;
-    }
-    if ssh.failure(ints) != 0 {
+    if ssh.failure(ints) != 0 && !ssh.ended_cleanly(ssh.failure(ints)) {
         return ssh.failure(ints);
     }
-    if socket_ended {
+    if ssh.failure(ints) == 0 && socket_ended {
         return 1;
     }
     return 0;
 }
 
-fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write] int {
-    var status = 0;
+fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write] int {
+    var status = 255;
     match tcp_connect(net, address, port) {
         Dialed::Ok(c) => {
             var conn = c;
             let intsb = box_slice(heap, ssh.ints_len(), 0);
-            let bytesb = box_slice(heap, ssh.bytes_len(ssh.packet_max()), byte_of(0));
+            let bytesb = box_slice(heap, ssh.bytes_len(packet), byte_of(0));
             let inqb = box_slice(heap, 16384, byte_of(0));
             borrow mut intsb as &!iw in {
                 borrow mut bytesb as &!bw in {
                     borrow mut inqb as &!qw in {
                         borrow mut conn as &!ch in {
-                            let started = ssh.start(contents(iw), contents(bw), seed, public, user, entropy, pq);
-                            var ended = started;
-                            if started == 0 {
-                                ended = exchange(io, ch, contents(iw), contents(bw), list, count, contents(qw));
+                            var ended = ssh.start(contents(iw), contents(bw), seed, public, user, entropy, pq);
+                            if ended == 0 && len(command) > 0 {
+                                ended = ssh.command(contents(iw), contents(bw), command);
                             }
+                            if ended == 0 {
+                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, len(command) > 0);
+                            }
+                            let exit = ssh.exit_status(contents(iw));
                             if ended == 1 {
                                 io.error_all(io, "ssh: the server closed the connection\n");
-                                status = 1;
                             } else if ended != 0 {
                                 io.error_all(io, "ssh: refused: ");
                                 io.error_all(io, ssh.refusal_tag(ended));
                                 io.error_all(io, "\n");
-                                status = 1;
+                            } else if len(command) == 0 {
+                                status = 0;
+                            } else if exit >= 0 && exit <= 255 {
+                                status = exit;
+                            } else if exit == 256 {
+                                io.error_all(io, "ssh: the command ended by a signal\n");
+                            } else {
+                                io.error_all(io, "ssh: the command ended without an exit status\n");
                             }
                         }
                         ssh.forget(contents(iw), contents(bw));
@@ -218,10 +287,14 @@ fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l](io: &!i Io, net: &n Net(""), heap: &
         }
         Dialed::Failed(e) => {
             io.error_all(io, "ssh: the server cannot be reached\n");
-            status = 3;
         }
     }
     return status;
+}
+
+// The most input `--input` sends.
+fn input_cap() -> [] int {
+    return 1048576;
 }
 
 fn main(world: World) -> [] int {
@@ -236,25 +309,55 @@ fn main(world: World) -> [] int {
         borrow args as &g in {
             var pq = ssh.pq_offer();
             var entropy_at = 0;
+            var input_at = 0;
+            var packet = ssh.packet_max();
+            var usage = false;
             var k = 6;
-            while k < arg_count(g) && status == 0 {
+            var options = true;
+            while k < arg_count(g) && options && !usage {
                 if same(arg(g, k), "--pq") && k + 1 < arg_count(g) {
                     pq = pq_of(arg(g, k + 1));
                     if pq < 0 {
-                        status = 2;
+                        usage = true;
                     }
                     k = k + 2;
                 } else if same(arg(g, k), "--entropy") && k + 1 < arg_count(g) {
                     entropy_at = k + 1;
                     k = k + 2;
+                } else if same(arg(g, k), "--packet") && k + 1 < arg_count(g) {
+                    packet = number_of(arg(g, k + 1));
+                    if packet < ssh.packet_min() || packet > ssh.packet_max() {
+                        usage = true;
+                    }
+                    k = k + 2;
+                } else if same(arg(g, k), "--input") && k + 1 < arg_count(g) {
+                    input_at = k + 1;
+                    k = k + 2;
+                } else if same(arg(g, k), "--") {
+                    k = k + 1;
+                    options = false;
+                } else if len(arg(g, k)) >= 2 && int_of(arg(g, k)[0]) == '-' && int_of(arg(g, k)[1]) == '-' {
+                    usage = true;
                 } else {
-                    status = 2;
-                    k = arg_count(g);
+                    options = false;
                 }
             }
-            if arg_count(g) < 6 || status != 0 || number_of(arg(g, 2)) < 0 || len(arg(g, 5)) < 1 || len(arg(g, 5)) > 64 || len(arg(g, 1)) > 15 {
-                io.error_all(i, "usage: ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE]\n");
-                status = 2;
+            // The command: the words from `k`, joined by spaces.
+            var command_len = 0;
+            var c = k;
+            while c < arg_count(g) {
+                if c > k {
+                    command_len = command_len + 1;
+                }
+                command_len = command_len + len(arg(g, c));
+                c = c + 1;
+            }
+            if arg_count(g) < 6 || usage || number_of(arg(g, 2)) < 0 || len(arg(g, 5)) < 1 || len(arg(g, 5)) > 64 || len(arg(g, 1)) > 15 || command_len > ssh.command_cap() || input_at > 0 && command_len == 0 {
+                io.error_all(i, "usage: ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE] [--input FILE] [--packet N] [--] [command ...]\n");
+                if command_len > ssh.command_cap() {
+                    io.error_all(i, "ssh: the command is longer than 256 bytes\n");
+                }
+                status = 255;
             } else {
                 region r {
                     let seed = alloc_slice[r](33, byte_of(0));
@@ -264,11 +367,23 @@ fn main(world: World) -> [] int {
                     let list = alloc_slice[r](1024, byte_of(0));
                     let name = alloc_slice[r](64, byte_of(0));
                     let hashed = alloc_slice[r](1, 0);
+                    let command = alloc_slice[r](ssh.command_cap(), byte_of(0));
+                    var at = 0;
+                    c = k;
+                    while c < arg_count(g) {
+                        if c > k {
+                            command[at] = byte_of(' ');
+                            at = at + 1;
+                        }
+                        copy_into(command[at..at + len(arg(g, c))], arg(g, c));
+                        at = at + len(arg(g, c));
+                        c = c + 1;
+                    }
                     var count = 0;
                     borrow fs as &f in {
                         if fs_read(f, arg(g, 4), seed) != 32 {
                             io.error_all(i, "ssh: the user key file must hold exactly 32 bytes\n");
-                            status = 5;
+                            status = 255;
                         } else {
                             var source = "/dev/urandom";
                             if entropy_at > 0 {
@@ -276,14 +391,14 @@ fn main(world: World) -> [] int {
                             }
                             if fs_read(f, source, entropy) < 32 {
                                 io.error_all(i, "ssh: no entropy\n");
-                                status = 5;
+                                status = 255;
                             }
                         }
                         if status == 0 {
                             let got = fs_read(f, arg(g, 3), text);
                             if got < 0 {
                                 io.error_all(i, "ssh: cannot read the known hosts file\n");
-                                status = 5;
+                                status = 255;
                             } else {
                                 let n = known.name_of(arg(g, 1), number_of(arg(g, 2)), name);
                                 count = known.keys_for(text[0..got], name[0..n], list, hashed);
@@ -296,9 +411,25 @@ fn main(world: World) -> [] int {
                     if status == 0 {
                         ed25519.public_key_from_seed(seed[0..32], public);
                         borrow mut heap as &!h in {
-                            borrow net as &n in {
-                                status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, arg(g, 5), entropy[0..32], pq, list, count);
+                            let inputb = box_slice(h, input_cap() + 1, byte_of(0));
+                            borrow mut inputb as &!dw in {
+                                var input_len = 0;
+                                if input_at > 0 {
+                                    borrow fs as &f in {
+                                        input_len = fs_read(f, arg(g, input_at), contents(dw));
+                                    }
+                                    if input_len < 0 || input_len > input_cap() {
+                                        io.error_all(i, "ssh: cannot read the input file, or it is longer than 1 MiB\n");
+                                        status = 255;
+                                    }
+                                }
+                                if status == 0 {
+                                    borrow net as &n in {
+                                        status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, arg(g, 5), entropy[0..32], pq, list, count, command[0..at], contents(dw)[0..input_len], packet);
+                                    }
+                                }
                             }
+                            unbox_slice(h, inputb);
                         }
                     }
                     bytes.zero(seed);
