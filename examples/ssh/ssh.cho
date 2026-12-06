@@ -1,0 +1,317 @@
+edition 9;
+
+// `ssh` -- an SSH client on Linux and macOS, over `ssh_client`: the host that `docs/client.md` section 2 describes,
+// with a socket and files where a kernel has a network stack and a table. It is what the client's tests dial with,
+// not a replacement for OpenSSH's `ssh` (section 1).
+//
+//     ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE]
+//
+// Slice 2 (`docs/client.md` section 11): it does the key exchange, asks `<known-hosts-file>` about the server's key,
+// prints the exchange agreed and disconnects. Logging in and running a command are slice 3's.
+//
+// `<address>` is an IPv4 literal. `<known-hosts-file>` is OpenSSH's `known_hosts`, plain names and Ed25519 keys only
+// (`ssh_known`): a server whose key is not listed under its name is refused, never added. `<user-key-file>` is the 32
+// bytes of an Ed25519 seed, as `examples/sshd` takes its host key. The 32 bytes of entropy come from `/dev/urandom`;
+// `--entropy FILE` takes them from a file instead, for the recorded tests only (`scripts/record.py`): the same entropy
+// twice is the same secrets twice, which is no security at all.
+//
+// Exit status: 0 the exchange was done, 1 the connection was refused or ended (the reason on standard error), 2 a
+// usage error, 3 the server could not be reached, 5 a file cannot be read.
+
+import std.bytes;
+import std.ed25519;
+import std.io;
+import ssh_client as ssh;
+import ssh_known as known;
+import sshd_keys as keys;
+
+fn number_of[&a](text: &a [byte]) -> [] int {
+    var value = 0;
+    var i = 0;
+    while i < len(text) && value < 65536 {
+        let digit = bytes.digit_of(int_of(text[i]));
+        if digit < 0 {
+            return -1;
+        }
+        value = value * 10 + digit;
+        i = i + 1;
+    }
+    if value > 65535 || len(text) == 0 {
+        return -1;
+    }
+    return value;
+}
+
+fn same[&x, &y](x: &x [byte], y: &y [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if int_of(x[i]) != int_of(y[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The setting `--pq` names, or -1.
+fn pq_of[&a](text: &a [byte]) -> [] int {
+    if same(text, "off") {
+        return ssh.pq_off();
+    }
+    if same(text, "offer") {
+        return ssh.pq_offer();
+    }
+    if same(text, "require") {
+        return ssh.pq_require();
+    }
+    return -1;
+}
+
+fn listed[&l, &k](list: &l [byte], count: int, key: &k [byte]) -> [] bool {
+    var found = false;
+    var i = 0;
+    while i < count && !found {
+        found = same(list[i * 32..i * 32 + 32], key);
+        i = i + 1;
+    }
+    return found;
+}
+
+// One connection, from the first byte to the last: answers why it ended (`ssh.refusal_tag`), 0 if the exchange was
+// done, or 1 if the socket ended first. `ints` and `bytes` were started (`ssh.start`).
+fn exchange[&i, &c, &n, &b, &l, &q](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte]) -> [io_write, err_write, conn_read, conn_write] int {
+    var going = true;
+    var done = false;
+    var socket_ended = false;
+    // What was read from the socket and not yet taken: `inq[from..to]`.
+    var from = 0;
+    var to = 0;
+    region r {
+        let line = alloc_slice[r](96, byte_of(0));
+        while going {
+            var flushing = true;
+            while flushing {
+                let out = ssh.pending(ints, bytes);
+                if len(out) == 0 {
+                    flushing = false;
+                } else {
+                    match conn_write(conn, out) {
+                        Sent::Wrote(w) => {
+                            ssh.sent(ints, bytes, w);
+                        }
+                        Sent::Again => {
+                        }
+                        Sent::Failed(e) => {
+                            flushing = false;
+                            going = false;
+                            socket_ended = true;
+                        }
+                    }
+                }
+            }
+            let want = ssh.wants(ints);
+            if !going || want == ssh.want_nothing() {
+                going = false;
+            } else if want == ssh.want_host_key() {
+                let key = ssh.host_key(ints, bytes);
+                io.write_all(io, "host key ");
+                io.write_all(io, line[0..keys.line_of(key, line)]);
+                io.newline(io);
+                let accept = listed(list, count, key);
+                if !accept {
+                    io.error_all(io, "ssh: this key is not in the known hosts file under this server's name\n");
+                }
+                ssh.host_decide(ints, bytes, accept);
+            } else if ssh.exchanged(ints) && !done {
+                done = true;
+                io.write_all(io, "exchanged ");
+                if ssh.group(ints) == 2 {
+                    io.write_all(io, "mlkem768x25519-sha256");
+                } else {
+                    io.write_all(io, "curve25519-sha256");
+                }
+                io.newline(io);
+                ssh.disconnect(ints, bytes);
+            } else if from < to {
+                let took = ssh.feed(ints, bytes, inq[from..to]);
+                if took > 0 {
+                    from = from + took;
+                } else if took == 0 && ssh.wants(ints) == ssh.want_input() && len(ssh.pending(ints, bytes)) == 0 {
+                    // Nothing taken, nothing to send, nothing asked: a packet larger than the buffer. Not reached while
+                    // the buffer is `packet_max()`, which `next_packet` refuses past.
+                    going = false;
+                }
+                if from == to {
+                    from = 0;
+                    to = 0;
+                }
+            } else {
+                match conn_read(conn, inq) {
+                    Received::Data(got) => {
+                        from = 0;
+                        to = got;
+                    }
+                    Received::End => {
+                        going = false;
+                        socket_ended = true;
+                    }
+                    Received::Again => {
+                    }
+                    Received::Failed(e) => {
+                        going = false;
+                        socket_ended = true;
+                    }
+                }
+            }
+        }
+    }
+    if done && (ssh.failure(ints) == 0 || ssh.ended_cleanly(ssh.failure(ints))) {
+        return 0;
+    }
+    if ssh.failure(ints) != 0 {
+        return ssh.failure(ints);
+    }
+    if socket_ended {
+        return 1;
+    }
+    return 0;
+}
+
+fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write] int {
+    var status = 0;
+    match tcp_connect(net, address, port) {
+        Dialed::Ok(c) => {
+            var conn = c;
+            let intsb = box_slice(heap, ssh.ints_len(), 0);
+            let bytesb = box_slice(heap, ssh.bytes_len(ssh.packet_max()), byte_of(0));
+            let inqb = box_slice(heap, 16384, byte_of(0));
+            borrow mut intsb as &!iw in {
+                borrow mut bytesb as &!bw in {
+                    borrow mut inqb as &!qw in {
+                        borrow mut conn as &!ch in {
+                            let started = ssh.start(contents(iw), contents(bw), seed, public, user, entropy, pq);
+                            var ended = started;
+                            if started == 0 {
+                                ended = exchange(io, ch, contents(iw), contents(bw), list, count, contents(qw));
+                            }
+                            if ended == 1 {
+                                io.error_all(io, "ssh: the server closed the connection\n");
+                                status = 1;
+                            } else if ended != 0 {
+                                io.error_all(io, "ssh: refused: ");
+                                io.error_all(io, ssh.refusal_tag(ended));
+                                io.error_all(io, "\n");
+                                status = 1;
+                            }
+                        }
+                        ssh.forget(contents(iw), contents(bw));
+                    }
+                }
+            }
+            unbox_slice(heap, intsb);
+            unbox_slice(heap, bytesb);
+            unbox_slice(heap, inqb);
+            conn_close(conn);
+        }
+        Dialed::Failed(e) => {
+            io.error_all(io, "ssh: the server cannot be reached\n");
+            status = 3;
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    release(ffi);
+    release(clock);
+    release(signals);
+    release(exec);
+    release(tty);
+    var status = 0;
+    borrow mut io as &!i in {
+        borrow args as &g in {
+            var pq = ssh.pq_offer();
+            var entropy_at = 0;
+            var k = 6;
+            while k < arg_count(g) && status == 0 {
+                if same(arg(g, k), "--pq") && k + 1 < arg_count(g) {
+                    pq = pq_of(arg(g, k + 1));
+                    if pq < 0 {
+                        status = 2;
+                    }
+                    k = k + 2;
+                } else if same(arg(g, k), "--entropy") && k + 1 < arg_count(g) {
+                    entropy_at = k + 1;
+                    k = k + 2;
+                } else {
+                    status = 2;
+                    k = arg_count(g);
+                }
+            }
+            if arg_count(g) < 6 || status != 0 || number_of(arg(g, 2)) < 0 || len(arg(g, 5)) < 1 || len(arg(g, 5)) > 64 || len(arg(g, 1)) > 15 {
+                io.error_all(i, "usage: ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE]\n");
+                status = 2;
+            } else {
+                region r {
+                    let seed = alloc_slice[r](33, byte_of(0));
+                    let public = alloc_slice[r](32, byte_of(0));
+                    let entropy = alloc_slice[r](33, byte_of(0));
+                    let text = alloc_slice[r](16384, byte_of(0));
+                    let list = alloc_slice[r](1024, byte_of(0));
+                    let name = alloc_slice[r](64, byte_of(0));
+                    let hashed = alloc_slice[r](1, 0);
+                    var count = 0;
+                    borrow fs as &f in {
+                        if fs_read(f, arg(g, 4), seed) != 32 {
+                            io.error_all(i, "ssh: the user key file must hold exactly 32 bytes\n");
+                            status = 5;
+                        } else {
+                            var source = "/dev/urandom";
+                            if entropy_at > 0 {
+                                source = arg(g, entropy_at);
+                            }
+                            if fs_read(f, source, entropy) < 32 {
+                                io.error_all(i, "ssh: no entropy\n");
+                                status = 5;
+                            }
+                        }
+                        if status == 0 {
+                            let got = fs_read(f, arg(g, 3), text);
+                            if got < 0 {
+                                io.error_all(i, "ssh: cannot read the known hosts file\n");
+                                status = 5;
+                            } else {
+                                let n = known.name_of(arg(g, 1), number_of(arg(g, 2)), name);
+                                count = known.keys_for(text[0..got], name[0..n], list, hashed);
+                                if count == 0 && hashed[0] > 0 {
+                                    io.error_all(i, "ssh: the known hosts file has hashed names, which this cannot read\n");
+                                }
+                            }
+                        }
+                    }
+                    if status == 0 {
+                        ed25519.public_key_from_seed(seed[0..32], public);
+                        borrow mut heap as &!h in {
+                            borrow net as &n in {
+                                status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, arg(g, 5), entropy[0..32], pq, list, count);
+                            }
+                        }
+                    }
+                    bytes.zero(seed);
+                    bytes.zero(entropy);
+                }
+            }
+        }
+        flush_out(i);
+    }
+    release(net);
+    release(heap);
+    release(fs);
+    release(args);
+    release(io);
+    return status;
+}

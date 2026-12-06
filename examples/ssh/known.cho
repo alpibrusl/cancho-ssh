@@ -1,0 +1,92 @@
+edition 7;
+module ssh_known;
+import sshd_keys as keys;
+
+// `ssh_known` -- OpenSSH's `known_hosts`, as far as `examples/ssh` reads it (`docs/client.md` section 12, decision 4):
+// `<names> ssh-ed25519 <base64> [comment]`, the names separated by commas, a port other than 22 written
+// `[address]:port`. Only plain names and Ed25519 keys are read. A hashed name (`|1|...`) cannot be matched without
+// HMAC-SHA1, which this does not have: it is counted, so that a refusal can say why.
+
+// The name OpenSSH looks up for `address` and `port`, into `out` (at least 64 bytes); answers its length.
+pub fn name_of[&a, &o](address: &a [byte], port: int, out: &!o [byte]) -> [] int {
+    if port == 22 {
+        copy_into(out[0..len(address)], address);
+        return len(address);
+    }
+    out[0] = byte_of('[');
+    copy_into(out[1..1 + len(address)], address);
+    var n = 1 + len(address);
+    out[n] = byte_of(']');
+    out[n + 1] = byte_of(':');
+    n = n + 2;
+    var digits = 1;
+    var p = port;
+    while p >= 10 {
+        digits = digits + 1;
+        p = p / 10;
+    }
+    var k = digits;
+    p = port;
+    while k > 0 {
+        out[n + k - 1] = byte_of('0' + p % 10);
+        p = p / 10;
+        k = k - 1;
+    }
+    return n + digits;
+}
+
+// Is `name` one of the comma-separated names of `names`?
+fn named[&s, &n](names: &s [byte], name: &n [byte]) -> [] bool {
+    var found = false;
+    var from = 0;
+    var i = 0;
+    while i <= len(names) && !found {
+        var at_end = i == len(names);
+        if !at_end {
+            at_end = int_of(names[i]) == ',';
+        }
+        if at_end {
+            if i - from == len(name) {
+                var same = true;
+                var k = 0;
+                while k < len(name) {
+                    if int_of(names[from + k]) != int_of(name[k]) {
+                        same = false;
+                    }
+                    k = k + 1;
+                }
+                found = same;
+            }
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+// The Ed25519 keys `text` lists for `name`, into `list`, 32 bytes each; answers how many. `hashed[0]` is set to how
+// many lines had a hashed name.
+pub fn keys_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
+    var count = 0;
+    var at = 0;
+    hashed[0] = 0;
+    while at < len(text) {
+        var end = at;
+        while end < len(text) && int_of(text[end]) != '\n' {
+            end = end + 1;
+        }
+        var space = at;
+        while space < end && int_of(text[space]) != ' ' {
+            space = space + 1;
+        }
+        if space > at && space < end {
+            if int_of(text[at]) == '|' {
+                hashed[0] = hashed[0] + 1;
+            } else if named(text[at..space], name) && count * 32 + 32 <= len(list) {
+                count = count + keys.read(text[space + 1..end], list[count * 32..len(list)]);
+            }
+        }
+        at = end + 1;
+    }
+    return count;
+}

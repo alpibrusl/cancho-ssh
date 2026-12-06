@@ -11,7 +11,7 @@ jobs:
         # compiler and qemu run the object built for aarch64-none-elf (`scripts/bare_run.py`)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm openssh-client dropbear-bin qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y clang lld llvm openssh-client openssh-server dropbear-bin qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           python3 -m pip install --break-system-packages cryptography asyncssh paramiko
       - name: which compiler
         # the revision the sources were written for is the one in cancho.toml
@@ -30,6 +30,9 @@ jobs:
           git -C /tmp/cancho checkout "${{ steps.pin.outputs.rev }}"
           sh /tmp/cancho/scripts/build-standalone.sh --seed --out /tmp/cancho-out --rev "${{ steps.pin.outputs.rev }}"
       - name: the gate
+        # OpenSSH's sshd is installed above: the client's interoperation must find it (scripts/client_interop.py)
+        env:
+          CLIENT_NEED_SSHD: "1"
         run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho
 
   # OpenSSH has `mlkem768x25519-sha256` since 9.9 and warns of an exchange without one since 10.1; ubuntu-24.04 has
@@ -42,13 +45,15 @@ jobs:
     timeout-minutes: 45
     env:
       INTEROP_NEED_HYBRID: "1"
+      CLIENT_NEED_SSHD: "1"
     steps:
       - name: tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client dropbear-bin python3 python3-pip
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client openssh-server dropbear-bin python3 python3-pip
           python3 -m pip install --break-system-packages cryptography asyncssh paramiko
           ssh -V
+          sshd -V 2>&1 | head -1 || true
       - uses: actions/checkout@v4
       - name: which compiler
         id: pin

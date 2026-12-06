@@ -8,6 +8,12 @@ sources = ["examples/sshd", "src"]
 std = true
 out = "build/sshd"
 
+[[bin]]
+name = "ssh"
+sources = ["examples/ssh", "examples/sshd/keys.cho", "src"]
+std = true
+out = "build/ssh"
+
 [[test]]
 name = "sha256"
 sources = ["tests/sha256_test.cho", "tests/support.cho", "src"]
@@ -26,4 +32,9 @@ std = true
 [[test]]
 name = "server"
 sources = ["tests/server_test.cho", "src"]
+std = true
+
+[[test]]
+name = "client"
+sources = ["tests/client_test.cho", "tests/recorded.cho", "tests/support.cho", "src"]
 std = true

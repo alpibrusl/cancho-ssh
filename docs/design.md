@@ -327,9 +327,13 @@ with this change (their text was no longer in the source) and were written again
 fails when that happens, which is how it was seen. The mutants are the checks their author thought of; the
 survivor of the first run is what that is worth.
 
+The client's slice 2 ([`client.md`](client.md) section 11) adds nine, whose names begin `client:`, all caught: five by
+the lying server, two by the client's interoperation, two by `tests`. The server's 34 are unchanged.
+
 ## 10. What this does not do
 
-- **No client.** Only the server side is written. [`client.md`](client.md) is the design of one, not built.
+- **No client that logs in.** [`client.md`](client.md) is the design of one; its key exchange is built (slice 2),
+  its login and session are not.
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.
