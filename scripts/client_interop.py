@@ -33,9 +33,35 @@ def check(name, ok, detail=""):
             sys.exit(1)
 
 
-def openssh_has_hybrid():
-    r = subprocess.run(["ssh", "-Q", "kex"], capture_output=True)
-    return HYBRID in r.stdout.decode().split()
+def offers_hybrid(port):
+    """Does the server on `port` list the hybrid? Read from its own KEXINIT, which it sends in the clear after the
+    identification lines, by a socket of this script's: the server's word, not the client's, and not a table of
+    versions (Dropbear 2022.83 has no hybrid and 2025.89 has).
+    """
+    import socket
+    import struct
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(b"SSH-2.0-probe\r\n")
+        data = b""
+        while True:
+            while b"\n" not in data:
+                got = s.recv(4096)
+                if not got:
+                    return False
+                data += got
+            line, data = data.split(b"\n", 1)
+            if line.startswith(b"SSH-"):
+                break
+        while len(data) < 4 or len(data) < 4 + struct.unpack(">I", data[:4])[0]:
+            got = s.recv(65536)
+            if not got:
+                return False
+            data += got
+        payload = data[5:]
+        if payload[0] != 20:
+            return False
+        n = struct.unpack(">I", payload[17:21])[0]
+        return HYBRID in payload[21:21 + n].decode().split(",")
 
 
 def main():
@@ -50,8 +76,6 @@ def main():
                            capture_output=True, timeout=60)
         return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
 
-    # Which exchange each server has, as the library or the version says.
-    hybrid = {"openssh": openssh_has_hybrid(), "dropbear": False, "asyncssh": True, "paramiko": True}
     # Each server once as it comes, and once narrowed to AES-256-GCM where it can be (Dropbear's cannot from the command line).
     narrowed = {"openssh": {"ciphers": GCM}, "asyncssh": {"ciphers": GCM}}
     for cls in servers.every():
@@ -59,13 +83,14 @@ def main():
             label = cls.name + (" with AES-256-GCM only" if options else "")
             try:
                 with cls(work, **options) as server:
+                    hybrid = offers_hybrid(server.port)
                     for pq in ("offer", "off", "require"):
                         code, said = run(server, pq)
-                        if pq == "require" and not hybrid[cls.name]:
+                        if pq == "require" and not hybrid:
                             check("%s, --pq require, is refused: it has no hybrid" % label,
                                   code == 1 and "refused: ssh-no-common-algorithm" in said, said + server.log()[-600:])
                         else:
-                            group = HYBRID if (pq != "off" and hybrid[cls.name]) else CURVE
+                            group = HYBRID if (pq != "off" and hybrid) else CURVE
                             check("%s, --pq %s: the exchange is %s and the service is accepted under its keys" % (label, pq, group),
                                   code == 0 and ("exchanged " + group + "\n") in said, said + server.log()[-600:])
                     if not options:

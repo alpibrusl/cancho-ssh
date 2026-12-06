@@ -275,6 +275,11 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
   OpenSSH 10, with the hybrid.
 - **paramiko 5.1.0 has the hybrid and AES-256-GCM but not ChaCha20-Poly1305** (`paramiko.Transport._preferred_ciphers`
   and `_preferred_kex`): with it the client agrees AES-256-GCM.
+- **In CI** **[measured]**, the job on Ubuntu 26.04: OpenSSH 10's `sshd` agrees the hybrid with the client under
+  `offer` and `require`, also with AES-256-GCM alone, and its key is refused when the file does not list it. That
+  job's Dropbear is 2025.89, which **has** the hybrid: the first run expected Dropbear never to have it and failed
+  where the client rightly agreed it. Which servers have the hybrid is now read from each server's own KEXINIT, by
+  the test's socket, not from a table of versions.
 - `scripts/client_interop.py`: 19 checks here, each server under each setting, AES-256-GCM alone where the server can
   be narrowed to it, a key the file does not list, the right key under another name, and a hashed file.
 - `scripts/client_hostile.py` with `scripts/minisshd.py`, the lying server: 35 cases of section 8's list, the
