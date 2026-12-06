@@ -11,7 +11,9 @@ jobs:
         # compiler and qemu run the object built for aarch64-none-elf (`scripts/bare_run.py`)
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm openssh-client openssh-server dropbear-bin qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y clang lld llvm openssh-client dropbear-bin qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          # OpenSSH's server alone: its recommended ssh-import-id brings Debian's python3-cryptography, which pip cannot replace
+          sudo apt-get install -y --no-install-recommends openssh-server
           python3 -m pip install --break-system-packages cryptography asyncssh paramiko
       - name: which compiler
         # the revision the sources were written for is the one in cancho.toml
@@ -50,7 +52,9 @@ jobs:
       - name: tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client openssh-server dropbear-bin python3 python3-pip
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client dropbear-bin python3 python3-pip
+          # OpenSSH's server alone: its recommended ssh-import-id brings Debian's python3-cryptography, which pip cannot replace
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
           python3 -m pip install --break-system-packages cryptography asyncssh paramiko
           ssh -V
           sshd -V 2>&1 | head -1 || true
