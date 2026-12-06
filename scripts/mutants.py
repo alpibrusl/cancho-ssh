@@ -53,6 +53,16 @@ MUTANTS = [
     ("the hybrid's exchange hash leaves out the ciphertext", "src/kex.cho", "            hash_string(st, mine);\n            hash_secret(st, k, hybrid);", "            hash_string(st, mine[ours - 32..ours]);\n            hash_secret(st, k, hybrid);", "hostile.py"),
     ("the hybrid's share may be a byte long", "src/kex.cho", "    if wire.string_len(bytes[at..at + n], 1) != theirs || n != 5 + theirs {", "    if wire.string_len(bytes[at..at + n], 1) < theirs || n < 5 + theirs {", UNIT),
     ("SHA-256 rotates by one bit too few", "src/sha256.cho", "let s1 = rotr32(we, 6) ^ rotr32(we, 11) ^ rotr32(we, 25);", "let s1 = rotr32(we, 6) ^ rotr32(we, 11) ^ rotr32(we, 24);", UNIT),
+    # The client's (docs/client.md section 8), from slice 2.
+    ("client: the host key's signature is not checked", "src/kex_client.cho", "if ed25519.verify(host, h, sblob[19..83]) != 1 {", "if ed25519.verify(host, h, sblob[19..83]) < 0 {", "client_hostile.py"),
+    ("client: the host's no is not obeyed", "src/client.cho", "    if !accept {\n        return fail(ints, bytes, wire.host_key_refused());\n    }\n", "", "client_hostile.py"),
+    ("client: a share of the wrong length is taken", "src/kex_client.cho", "    if qs != theirs {\n        return wire.bad_key_share();\n    }\n", "", "client_hostile.py"),
+    ("client: a low-order X25519 half is taken", "src/kex_client.cho", "their_share[theirs - 32..theirs], k) != 0 {", "their_share[theirs - 32..theirs], k) < -100 {", "client_hostile.py"),
+    ("client: strict key exchange does not look at the server's first packet", "src/kex_client.cho", "        if ints[slot.i_packet_seq()] != 0 {\n            return wire.strict_kex();\n        }\n", "", "client_hostile.py"),
+    ("client: the read sequence number is not reset at NEWKEYS", "src/kex_client.cho", "    if slot.has(ints, slot.f_strict()) {\n        ints[slot.i_read_seq()] = 0;\n    }\n", "", "client_interop.py"),
+    ("client: it writes with the server's letters", "src/kex_client.cho", "'A', 'C', ints[slot.i_next_write_cipher()]", "'B', 'D', ints[slot.i_next_write_cipher()]", UNIT),
+    ("client: a seventeenth line before the identification is passed over", "src/client.cho", "if ints[slot.i_tries()] >= lines_most() {", "if ints[slot.i_tries()] >= lines_most() + 1 {", UNIT),
+    ("client: the host key is not kept for the host to see", "src/kex_client.cho", "            copy_into(bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32], host);\n", "", "client_interop.py"),
 ]
 
 

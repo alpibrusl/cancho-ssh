@@ -12,8 +12,9 @@
 # and with the bare probe), bare (the probe builds for aarch64-none-elf and its object calls nothing but its four
 # drivers and the heap's bounds), store (the committed `.cancho-vcs` is what `cancho vcs publish --dir src` writes, so a
 # dependent that pins a commit gets these sources), tests (`cancho test` over tests/*_test.cho, with the number of tests each must
-# pass), interop (scripts/interop.py: OpenSSH's client and others against examples/sshd), hostile (scripts/hostile.py:
-# clients that misbehave), run (scripts/bare_run.py: the bare object, run on AArch64 under qemu, logged in to).
+# pass), interop (scripts/interop.py: OpenSSH's client and others against examples/sshd; scripts/client_interop.py:
+# examples/ssh against OpenSSH's, Dropbear's, asyncssh's and paramiko's servers), hostile (scripts/hostile.py: clients
+# that misbehave; scripts/client_hostile.py: a server that lies), run (scripts/bare_run.py: the bare object, run on AArch64 under qemu, logged in to).
 # interop and hostile need python3 with `cryptography` and OpenSSH's client; run also needs a cross compiler and
 # qemu. A stage whose tools are missing fails, except run, which says that it was skipped.
 # Exit status: 0 if every stage ran and passed, 1 if one failed, 2 for a bad call.
@@ -43,7 +44,7 @@ wanted() { [ -z "$only" ] && case "$skip" in *" $1 "*) return 1 ;; esac; [ -z "$
 fail() { echo "gate: FAILED at stage $1" >&2; exit 1; }
 stage() { echo "gate: $1" >&2; }
 
-package="src/auth.cho src/channel.cho src/cipher.cho src/kex.cho src/server.cho src/sha256.cho src/slot.cho src/wire.cho"
+package="src/auth.cho src/auth_client.cho src/channel.cho src/cipher.cho src/client.cho src/kex.cho src/kex_client.cho src/server.cho src/sha256.cho src/slot.cho src/wire.cho"
 probe="tests/probes/bare.cho examples/sshd/shell.cho $package"
 mkdir -p build
 
@@ -61,8 +62,9 @@ if wanted files; then
 fi
 
 if wanted check; then
-  stage "check: the package with the example, and with the bare probe"
+  stage "check: the package with the two examples, and with the bare probe"
   "$cancho" check examples/sshd/*.cho $package --std || fail check
+  "$cancho" check examples/ssh/*.cho examples/sshd/keys.cho $package --std || fail check
   "$cancho" check $probe --std || fail check
 fi
 
@@ -95,24 +97,27 @@ if wanted tests; then
   # Each line: the test file, and how many tests it must pass. A file that passes fewer has lost one.
   while read -r file count; do
     [ -n "$file" ] || continue
-    out=$("$cancho" test "$file" tests/support.cho $package --std 2>&1) || { echo "$out" >&2; fail tests; }
+    out=$("$cancho" test "$file" tests/support.cho tests/recorded.cho $package --std 2>&1) || { echo "$out" >&2; fail tests; }
     echo "$out" | grep -q "test result: ok. $count passed; 0 failed" || { echo "$out" | tail -3 >&2; echo "gate: $file must pass $count tests" >&2; fail tests; }
   done <<LIST
 tests/sha256_test.cho 5
 tests/wire_test.cho 6
 tests/cipher_test.cho 7
 tests/server_test.cho 25
+tests/client_test.cho 9
 LIST
 fi
 
 if wanted interop; then
   stage "interop: real clients against examples/sshd"
   python3 scripts/interop.py || fail interop
+  python3 scripts/client_interop.py || fail interop
 fi
 
 if wanted hostile; then
   stage "hostile: clients that misbehave"
   python3 scripts/hostile.py || fail hostile
+  python3 scripts/client_hostile.py || fail hostile
 fi
 
 if wanted run; then

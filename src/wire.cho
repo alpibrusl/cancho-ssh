@@ -209,8 +209,11 @@ pub fn refusal_tag(code: int) -> [] &static [byte] {
 
 // The reason code of DISCONNECT (RFC 4253 section 11.1) that says a refusal to the client.
 pub fn disconnect_reason(code: int) -> [] int {
-    if code == no_common_algorithm() || code == bad_key_share() {
+    if code == no_common_algorithm() || code == bad_key_share() || code == bad_host_signature() {
         return 3;
+    }
+    if code == host_key_refused() {
+        return 9;
     }
     if code == bad_mac() {
         return 5;
@@ -254,6 +257,10 @@ pub fn msg_service_request() -> [] int {
 
 pub fn msg_service_accept() -> [] int {
     return 6;
+}
+
+pub fn msg_ext_info() -> [] int {
+    return 7;
 }
 
 pub fn msg_kexinit() -> [] int {

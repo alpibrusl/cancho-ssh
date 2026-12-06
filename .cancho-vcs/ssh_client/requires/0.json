@@ -1,0 +1,17 @@
+{
+  "store": "../ssh_auth_client",
+  "lock": {
+    "entries": {
+      "on_service_accept": {
+        "sig_id": "1989f90e6a6979391e8b5bd438e4163ac203ee904c631db6c62cbf77e499694c",
+        "stage_id": "462a70ecf570e8889fb2cc7a98c68342bdcb7e654b5f3bad5a21788288395509",
+        "source_hash": "d3f76b0ee2d8cac3f9bdc3d9f92a77d10001be02f6b74f3630dd7c286a46509d"
+      },
+      "send_service_request": {
+        "sig_id": "7015aab47c8bfef90f48b011796788254eb69516ff6d219e794ca829ffc61aef",
+        "stage_id": "6027548081285b38c267c4be2de5157da9b6dd8464f758cf3e139cece137f816",
+        "source_hash": "d3f76b0ee2d8cac3f9bdc3d9f92a77d10001be02f6b74f3630dd7c286a46509d"
+      }
+    }
+  }
+}

@@ -39,8 +39,8 @@ One algorithm of each kind, a second cipher and a second key exchange, all of th
 | channels | one `session` at a time: a shell or a command, with or without a terminal |
 
 with OpenSSH's strict key exchange (the Terrapin countermeasure) and re-keying when the client asks. No passwords,
-no forwarding, no SFTP. A client that shares no algorithm is refused and told why. There is no client yet:
-[`docs/client.md`](docs/client.md) is its design.
+no forwarding, no SFTP. A client that shares no algorithm is refused and told why. The client is being built from
+[`docs/client.md`](docs/client.md): it does the key exchange, the hybrid included, and cannot log in yet.
 
 ## Using it
 
