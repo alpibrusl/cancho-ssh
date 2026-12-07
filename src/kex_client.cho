@@ -34,6 +34,19 @@ pub fn pq_require() -> [] int {
     return 2;
 }
 
+// The names, with `ext-info-c` (RFC 8308) after them when `ext` (slice 7: no seed, or a certificate; the first
+// exchange only).
+fn put_kex_names[&o](out: &!o [byte], at: int, pq: int, ext: bool) -> [] int {
+    let names = kex_names(pq);
+    if !ext {
+        return wire.put_string(out, at, names);
+    }
+    let tail = ",ext-info-c";
+    var p = wire.put_u32(out, at, len(names) + len(tail));
+    p = wire.put_bytes(out, p, names);
+    return wire.put_bytes(out, p, tail);
+}
+
 fn kex_names(pq: int) -> [] &static [byte] {
     if pq == pq_off() {
         return "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com";
@@ -80,10 +93,10 @@ fn cipher_chosen[&l](names: &l [byte]) -> [] int {
 
 // This side's KEXINIT payload, for the cookie in `bytes`, into `out` (at least 512 bytes); answers its length. Built
 // again for the exchange hash rather than kept.
-fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, out: &!o [byte]) -> [] int {
+fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, ext: bool, out: &!o [byte]) -> [] int {
     var at = wire.put_byte(out, 0, wire.msg_kexinit());
     at = wire.put_bytes(out, at, bytes[slot.b_cookie()..slot.b_cookie() + 16]);
-    at = wire.put_string(out, at, kex_names(pq));
+    at = put_kex_names(out, at, pq, ext);
     at = wire.put_string(out, at, kex.host_key_name());
     at = wire.put_string(out, at, cipher_names());
     at = wire.put_string(out, at, cipher_names());
@@ -97,13 +110,18 @@ fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, out: &!o [byte]) -> [] int {
     return wire.put_u32(out, at, 0);
 }
 
+// Is `ext-info-c` in this side's KEXINIT? Only in the first, and only for slice 7's logins.
+fn ext_info[&i](ints: &i [int]) -> [] bool {
+    return slot.offers_ext_info(ints) && !slot.has(ints, slot.f_first_kex_done());
+}
+
 // Draws a cookie and queues this side's KEXINIT.
 pub fn send_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     var sent = 0;
     cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_cookie()..slot.b_cookie() + 16]);
     region r {
         let mine = alloc_slice[r](512, byte_of(0));
-        let n = our_kexinit(bytes, ints[slot.i_pq()], mine);
+        let n = our_kexinit(bytes, ints[slot.i_pq()], ext_info(ints), mine);
         sent = slot.queue_packet(ints, bytes, mine[0..n]);
     }
     if sent < 0 {
@@ -236,7 +254,7 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     var sent = 0;
     region r {
         let mine = alloc_slice[r](512, byte_of(0));
-        let m = our_kexinit(bytes, pq, mine);
+        let m = our_kexinit(bytes, pq, ext_info(ints), mine);
         kex.hash_string(st, mine[0..m]);
         kex.hash_string(st, bytes[at..at + n]);
         // The share: X25519's secret, and ML-KEM's seed for the hybrid, from the generator.
@@ -366,6 +384,8 @@ pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
             copy_into(bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32], host);
             if !slot.has(ints, slot.f_first_kex_done()) {
                 copy_into(bytes[slot.b_session_id()..slot.b_session_id() + 32], h);
+                // The server's signature over it, for a host that signs the login (`session-bind@openssh.com`).
+                copy_into(bytes[slot.b_exchange_signature()..slot.b_exchange_signature() + 64], sblob[19..83]);
             }
             kex.next_key(work, k, hybrid, h, bytes, 'A', 'C', ints[slot.i_next_write_cipher()], slot.b_next_write());
             kex.next_key(work, k, hybrid, h, bytes, 'B', 'D', ints[slot.i_next_read_cipher()], slot.b_next_read());

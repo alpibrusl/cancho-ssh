@@ -72,15 +72,19 @@ def wait_port(port, process, log, timeout=10):
 class Base:
     name = "?"
 
-    def __init__(self, workdir=None, user_public=None, banner=None):
+    def __init__(self, workdir=None, user_public=None, banner=None, authorized_text=None, trusted_ca=None):
         self.own_dir = workdir is None
+        # Slice 7: the `authorized_keys` file's text as given (a `cert-authority` line), and OpenSSH's
+        # `TrustedUserCAKeys` line.
+        self.authorized_text = authorized_text
+        self.trusted_ca = trusted_ca
         self.dir = workdir or tempfile.mkdtemp(prefix="cancho-ssh-server-")
         self.port = free_port()
         self.process = None
         self.user_public = user_public
         self.banner = banner
         self.user = pwd.getpwuid(os.geteuid()).pw_name
-        self.logins = user_public is not None
+        self.logins = user_public is not None or authorized_text is not None or trusted_ca is not None
 
     def write_file(self, name, data):
         path = os.path.join(self.dir, self.name + "." + name)
@@ -89,7 +93,9 @@ class Base:
         return path
 
     def authorized(self):
-        """An `authorized_keys` file with the user's key, or with none."""
+        """An `authorized_keys` file with the user's key, or with none; or with the text given."""
+        if self.authorized_text is not None:
+            return self.write_file("authorized_keys", self.authorized_text.encode())
         line = (key_line(self.user_public) + "\n").encode() if self.user_public else b""
         return self.write_file("authorized_keys", line)
 
@@ -167,8 +173,8 @@ class Python(Base):
     """asyncssh's or paramiko's server, run by `scripts/pyserver.py` in a process of its own. `rekey`: the server
     starts a re-key after that many bytes."""
 
-    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None):
-        Base.__init__(self, workdir, user_public, banner)
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None, **slice7):
+        Base.__init__(self, workdir, user_public, banner, **slice7)
         self.kex = kex
         self.ciphers = ciphers
         self.rekey = rekey
@@ -204,8 +210,8 @@ class Openssh(Base):
     without `sshd` (where `openssh-server` is not installed). `rekey`: its `RekeyLimit`, in bytes."""
     name = "openssh"
 
-    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None):
-        Base.__init__(self, workdir, user_public, banner)
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None, **slice7):
+        Base.__init__(self, workdir, user_public, banner, **slice7)
         self.kex = kex
         self.ciphers = ciphers
         self.rekey = rekey
@@ -228,6 +234,8 @@ class Openssh(Base):
             lines.append("Ciphers " + self.ciphers)
         if self.rekey:
             lines.append("RekeyLimit %d" % self.rekey)
+        if self.trusted_ca:
+            lines.append("TrustedUserCAKeys " + self.write_file("trusted_ca", (self.trusted_ca + "\n").encode()))
         with open(config, "w") as f:
             f.write("\n".join(lines) + "\n")
         # sshd wants its own path absolute and a privilege separation directory that exists.

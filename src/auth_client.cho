@@ -27,26 +27,67 @@ pub fn send_service_request[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] in
     return sent;
 }
 
-// USERAUTH_REQUEST, `publickey`, signed (RFC 4252 section 7): the signature is over the session identifier, as a
-// string, then the request up to the signature, by the user's key (RFC 8709).
-fn send_request[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
-    var sent = 0;
-    region r {
-        let m = alloc_slice[r](320, byte_of(0));
-        var p = wire.put_byte(m, 0, wire.msg_userauth_request());
-        p = wire.put_string(m, p, bytes[slot.b_user()..slot.b_user() + ints[slot.i_user_len()]]);
-        p = wire.put_string(m, p, "ssh-connection");
+fn hostbound_name() -> [] &static [byte] {
+    return "publickey-hostbound-v00@openssh.com";
+}
+
+fn certificate_name() -> [] &static [byte] {
+    return "ssh-ed25519-cert-v01@openssh.com";
+}
+
+// The room a request needs, and the bytes it signs (slice 7: a certificate of `certificate_cap()` and the server's key).
+pub fn request_cap() -> [] int {
+    return 1360;
+}
+
+pub fn sign_cap() -> [] int {
+    return 36 + request_cap();
+}
+
+// USERAUTH_REQUEST up to its signature, into `m`; answers its length. `publickey` (RFC 4252 section 7) with the user's
+// key, or with the certificate (OpenSSH's PROTOCOL.certkeys); `publickey-hostbound-v00@openssh.com` (OpenSSH's
+// PROTOCOL, section 2.5) when the server named it, which adds the server's host key after the user's.
+fn request_body[&i, &b, &m](ints: &i [int], bytes: &b [byte], m: &!m [byte]) -> [] int {
+    var p = wire.put_byte(m, 0, wire.msg_userauth_request());
+    p = wire.put_string(m, p, bytes[slot.b_user()..slot.b_user() + ints[slot.i_user_len()]]);
+    p = wire.put_string(m, p, "ssh-connection");
+    if slot.has(ints, slot.f_hostbound()) {
+        p = wire.put_string(m, p, hostbound_name());
+    } else {
         p = wire.put_string(m, p, "publickey");
-        p = wire.put_byte(m, p, 1);
+    }
+    p = wire.put_byte(m, p, 1);
+    if slot.has(ints, slot.f_certificate()) {
+        let n = wire.u32_at(bytes, slot.b_certificate_len());
+        p = wire.put_string(m, p, certificate_name());
+        p = wire.put_string(m, p, bytes[slot.b_certificate()..slot.b_certificate() + n]);
+    } else {
         p = wire.put_string(m, p, key_name());
         p = wire.put_u32(m, p, 51);
         p = wire.put_string(m, p, key_name());
         p = wire.put_string(m, p, bytes[slot.b_host_public()..slot.b_host_public() + 32]);
-        let signed = alloc_slice[r](36 + p, byte_of(0));
-        let q = wire.put_string(signed, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);
-        wire.put_bytes(signed, q, m[0..p]);
-        let sig = alloc_slice[r](64, byte_of(0));
-        ed25519.sign_with_public(bytes[slot.b_seed()..slot.b_seed() + 32], bytes[slot.b_host_public()..slot.b_host_public() + 32], signed, sig);
+    }
+    if slot.has(ints, slot.f_hostbound()) {
+        p = wire.put_u32(m, p, 51);
+        p = wire.put_string(m, p, key_name());
+        p = wire.put_string(m, p, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]);
+    }
+    return p;
+}
+
+// What the login's signature is over (RFC 4252 section 7), into `out` (at least `sign_cap()`): the session identifier
+// as a string, then the request up to the signature. Answers its length.
+pub fn signed_bytes[&i, &b, &o](ints: &i [int], bytes: &b [byte], out: &!o [byte]) -> [] int {
+    let q = wire.put_string(out, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);
+    return q + request_body(ints, bytes, out[q..len(out)]);
+}
+
+// The request with `sig`, the 64 bytes of an Ed25519 signature by the user's key over `signed_bytes`, queued.
+pub fn send_signed[&i, &b, &s](ints: &!i [int], bytes: &!b [byte], sig: &s [byte]) -> [] int {
+    var sent = 0;
+    region r {
+        let m = alloc_slice[r](request_cap() + 4 + 83, byte_of(0));
+        var p = request_body(ints, bytes, m);
         p = wire.put_u32(m, p, 83);
         p = wire.put_string(m, p, key_name());
         p = wire.put_string(m, p, sig);
@@ -56,6 +97,71 @@ fn send_request[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
         return sent;
     }
     slot.set_flag(ints, slot.f_request_sent());
+    return 0;
+}
+
+// The request, signed here by the user's seed (RFC 8709), or, with no seed, the host asked (`want_signature`).
+fn send_request[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if slot.has(ints, slot.f_signer()) {
+        ints[slot.i_want()] = slot.want_signature();
+        return 0;
+    }
+    var sent = 0;
+    region r {
+        let signed = alloc_slice[r](sign_cap(), byte_of(0));
+        let n = signed_bytes(ints, bytes, signed);
+        let sig = alloc_slice[r](64, byte_of(0));
+        ed25519.sign_with_public(bytes[slot.b_seed()..slot.b_seed() + 32], bytes[slot.b_host_public()..slot.b_host_public() + 32], signed[0..n], sig);
+        sent = send_signed(ints, bytes, sig);
+    }
+    return sent;
+}
+
+// EXT_INFO (RFC 8308), the payload of `n` bytes at `at`, to a client that offered `ext-info-c` (slice 7): once after
+// the first NEWKEYS, once before USERAUTH_SUCCESS, nowhere else. `publickey-hostbound@openssh.com` at version `0`
+// makes the login bound to this server, when it comes before the request. Other extensions are not read.
+pub fn on_ext_info[&i, &b](ints: &!i [int], bytes: &b [byte], at: int, n: int) -> [] int {
+    let phase = ints[slot.i_phase()];
+    var place = 0;
+    if phase == slot.phase_service() && !slot.has(ints, slot.f_ext_after_newkeys()) {
+        place = slot.f_ext_after_newkeys();
+    }
+    if phase == slot.phase_auth() && !slot.has(ints, slot.f_ext_in_auth()) {
+        place = slot.f_ext_in_auth();
+    }
+    if place == 0 {
+        return wire.unexpected_message();
+    }
+    let m = bytes[at..at + n];
+    if n < 5 {
+        return wire.decode();
+    }
+    let count = wire.u32_at(m, 1);
+    var p = 5;
+    var bound = false;
+    var k = 0;
+    while k < count {
+        let nl = wire.string_len(m, p);
+        if nl < 0 {
+            return wire.decode();
+        }
+        let vl = wire.string_len(m, p + 4 + nl);
+        if vl < 0 {
+            return wire.decode();
+        }
+        if wire.equal(m[p + 4..p + 4 + nl], "publickey-hostbound@openssh.com") && wire.equal(m[p + 8 + nl..p + 8 + nl + vl], "0") {
+            bound = true;
+        }
+        p = p + 8 + nl + vl;
+        k = k + 1;
+    }
+    if p != n {
+        return wire.decode();
+    }
+    slot.set_flag(ints, place);
+    if bound && phase == slot.phase_service() {
+        slot.set_flag(ints, slot.f_hostbound());
+    }
     return 0;
 }
 

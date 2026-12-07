@@ -26,14 +26,21 @@ from minissh import CHACHA, GCM, HYBRID, RAW, Closed, GcmKey, Reader, chacha, mp
 from cryptography.hazmat.primitives.poly1305 import Poly1305
 
 CURVE = "curve25519-sha256"
+CERT = b"ssh-ed25519-cert-v01@openssh.com"
 
 
 class Liar:
     """One connection, served in a thread, telling the lies named in `lies`."""
 
     def __init__(self, lies=(), kex=HYBRID + "," + CURVE, ciphers=CHACHA + "," + GCM, host_keys="ssh-ed25519",
-                 strict=True, lines=0, banner=None):
+                 strict=True, lines=0, banner=None, ca=None, hostbound=False):
         self.lies = set(lies)
+        # Slice 7 (`docs/client.md` section 11): `ca`, the 32-byte key of a certificate authority whose user
+        # certificates log in (and then only they do); `hostbound`, the EXT_INFO that names
+        # `publickey-hostbound@openssh.com` sent after NEWKEYS, to a client that offered `ext-info-c`.
+        self.ca = ca
+        self.hostbound = hostbound
+        self.bound = False
         self.banner = banner
         self.kex_names = kex
         self.cipher_names = ciphers
@@ -200,6 +207,7 @@ class Liar:
         if "ct_bit" in lie and hybrid:
             server_share = bytes([server_share[0] ^ 1]) + server_share[1:]
         host_blob = string(b"ssh-ed25519") + string(self.host_public)
+        self.host_blob = host_blob
         if "host_key_rsa" in lie:
             host_blob = string(b"ssh-rsa") + string(b"\x01\x00\x01") + string(os.urandom(257))
         if "host_key_short" in lie:
@@ -320,6 +328,15 @@ class Liar:
         if not self.negotiate(theirs):
             return
         self.exchange(mine, theirs, True)
+        offered = Reader(theirs[17:]).string().split(b",")
+        if b"ext-info-c" in offered:
+            self.log.append("ext-info-c offered")
+        if self.hostbound and b"ext-info-c" in offered:
+            ext = bytes([7]) + u32(1) + string(b"publickey-hostbound@openssh.com") + string(b"0")
+            self.send(ext)
+            if "ext_info_twice" in lie:
+                self.send(ext)
+            self.bound = True
         service = Reader(self.expect(5))
         service.byte()
         assert service.string() == b"ssh-userauth"
@@ -347,18 +364,29 @@ class Liar:
         user, service, method = r.string(), r.string(), r.string()
         signed = r.byte()
         algorithm, blob = r.string(), r.string()
+        if self.bound:
+            # OpenSSH's PROTOCOL, section 2.5: the server's host key after the user's, under the signature.
+            assert r.string() == self.host_blob, "the login is bound to another host key"
         before = r.at
         sig_blob = r.string()
         assert r.at == len(request), "bytes after the signature"
-        assert (service, method, signed, algorithm) == (b"ssh-connection", b"publickey", 1, b"ssh-ed25519")
-        b = Reader(blob)
-        assert b.string() == b"ssh-ed25519"
-        public = b.string()
+        wanted = b"publickey-hostbound-v00@openssh.com" if self.bound else b"publickey"
+        assert (service, method, signed) == (b"ssh-connection", wanted, 1), "method %r, %r wanted" % (method, wanted)
+        if self.ca is not None:
+            assert algorithm == CERT, "a plain key where a certificate is wanted"
+            public = self.certified(blob, user)
+        else:
+            assert algorithm == b"ssh-ed25519"
+            b = Reader(blob)
+            assert b.string() == b"ssh-ed25519"
+            public = b.string()
         s = Reader(sig_blob)
         assert s.string() == b"ssh-ed25519"
         signature = s.string()
         Ed25519PublicKey.from_public_bytes(public).verify(signature, string(self.session_id) + request[:before])
         self.log.append("signed right by the user's key, as %s" % user.decode())
+        if self.bound:
+            self.log.append("bound to this host")
         self.user_public = public
         if "kexinit_in_login" in lie:
             self.rekey()
@@ -374,10 +402,42 @@ class Liar:
             self.send(bytes([52]))
             self.send(bytes([94]) + u32(0) + string(b"early"))
         self.send(bytes([52]))
+        if "ext_info_late" in lie:
+            self.send(bytes([7]) + u32(0))
         if "banner_after_success" in lie:
             self.send(bytes([53]) + string(b"too late") + string(b""))
         self.log.append("logged in")
         self.session()
+
+    def certified(self, blob, user):
+        """The key an `ssh-ed25519-cert-v01@openssh.com` user certificate certifies, once the CA's signature over it,
+        its type and its principals are checked (OpenSSH's PROTOCOL.certkeys); dates and options are not judged here."""
+        c = Reader(blob)
+        assert c.string() == CERT
+        c.string()
+        public = c.string()
+        serial = struct.unpack(">Q", c.data[c.at:c.at + 8])[0]
+        c.at += 8
+        kind = c.u32()
+        key_id = c.string()
+        principals, p = [], Reader(c.string())
+        while p.at < len(p.data):
+            principals.append(p.string())
+        c.at += 16
+        c.string()
+        c.string()
+        c.string()
+        signer = Reader(c.string())
+        assert signer.string() == b"ssh-ed25519" and signer.string() == self.ca, "a certificate by another authority"
+        signed_to = c.at
+        sig = Reader(c.string())
+        assert c.at == len(blob), "bytes after the certificate's signature"
+        assert sig.string() == b"ssh-ed25519"
+        Ed25519PublicKey.from_public_bytes(self.ca).verify(sig.string(), blob[:signed_to])
+        assert kind == 1, "not a user certificate"
+        assert user in principals, "%r is not a principal" % user
+        self.log.append("a certificate by the authority, %s serial %d, for %s" % (key_id.decode(), serial, user.decode()))
+        return public
 
     def session(self):
         lie = self.lies

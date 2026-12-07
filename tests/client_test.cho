@@ -597,3 +597,161 @@ fn test_generated_login_and_session_messages_never_trap() -> [] int {
     }
     return 0;
 }
+
+// Slice 7: a certificate's first 108 bytes, as `start_with` reads them: its type, a nonce, the key it certifies.
+fn fake_certificate[&c, &k](cert: &!c [byte], key: &k [byte]) -> [] int {
+    var p = wire.put_string(cert, 0, "ssh-ed25519-cert-v01@openssh.com");
+    p = wire.put_u32(cert, p, 32);
+    p = p + 32;
+    return wire.put_string(cert, p, key);
+}
+
+fn test_start_with_refuses_a_certificate_it_cannot_present() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let key = alloc_slice[r](32, byte_of(1));
+        let other = alloc_slice[r](32, byte_of(2));
+        let cert = alloc_slice[r](ssh.certificate_cap() + 1, byte_of(0));
+        let n = fake_certificate(cert, key);
+        test.assert_eq(n, 108);
+        test.assert_eq(ssh.start_with(ints, bytes, key, key, cert[0..n], "u", key, 1), 0);
+        test.assert_eq(ssh.start_with(ints, bytes, key[0..0], key, cert[0..n], "u", key, 1), 0);
+        test.assert_eq(ssh.start_with(ints, bytes, key[0..0], key, "", "u", key, 1), 0);
+        test.assert_eq(ssh.start_with(ints, bytes, key[0..31], key, "", "u", key, 1), wire.bad_start());
+        // `start` keeps its seed: none is not a seed there.
+        test.assert_eq(ssh.start(ints, bytes, key[0..0], key, "u", key, 1), wire.bad_start());
+        // A certificate of another key, one byte short, of the cap and one more, and of another type.
+        test.assert_eq(ssh.start_with(ints, bytes, key, other, cert[0..n], "u", key, 1), wire.bad_start());
+        test.assert_eq(ssh.start_with(ints, bytes, key, key, cert[0..n - 1], "u", key, 1), wire.bad_start());
+        test.assert_eq(ssh.start_with(ints, bytes, key, key, cert[0..ssh.certificate_cap()], "u", key, 1), 0);
+        test.assert_eq(ssh.start_with(ints, bytes, key, key, cert, "u", key, 1), wire.bad_start());
+        cert[10] = byte_of('X');
+        test.assert_eq(ssh.start_with(ints, bytes, key, key, cert[0..n], "u", key, 1), wire.bad_start());
+    }
+    return 0;
+}
+
+// The KEXINIT's exchange list after `start_with`: `ext-info-c` after it with no seed or with a certificate, and only then.
+fn ext_list_is[&s, &c, &e](seed: &s [byte], cert: &c [byte], expected: &e [byte]) -> [] bool {
+    var same = false;
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let key = alloc_slice[r](32, byte_of(1));
+        ssh.start_with(ints, bytes, seed, key, cert, "u", key, ssh.pq_off());
+        let out = ssh.pending(ints, bytes);
+        let n = wire.string_len(out, 42);
+        same = n == len(expected) && wire.equal(out[46..46 + n], expected);
+    }
+    return same;
+}
+
+fn test_ext_info_is_offered_only_for_a_signer_or_a_certificate() -> [] int {
+    region r {
+        let key = alloc_slice[r](32, byte_of(1));
+        let cert = alloc_slice[r](108, byte_of(0));
+        fake_certificate(cert, key);
+        let plain = "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com";
+        let ext = "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com,ext-info-c";
+        test.assert(ext_list_is(key, "", plain));
+        test.assert(ext_list_is(key[0..0], "", ext));
+        test.assert(ext_list_is(key, cert, ext));
+        test.assert(ext_list_is(key[0..0], cert, ext));
+    }
+    return 0;
+}
+
+// The host's three answers do nothing unless a signature is wanted; when it is, a signature of the wrong length is
+// `ssh-bad-start` and a refusal `ssh-signer-refused`, each the end of the connection.
+fn test_the_signers_answers_only_when_a_signature_is_wanted() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let key = alloc_slice[r](32, byte_of(1));
+        let sig = alloc_slice[r](64, byte_of(3));
+        let out = alloc_slice[r](ssh.sign_cap(), byte_of(0));
+        test.assert_eq(ssh.start_with(ints, bytes, key[0..0], key, "", "u", key, 1), 0);
+        test.assert_eq(ssh.to_sign(ints, bytes, out), 0);
+        test.assert_eq(ssh.sign_given(ints, bytes, sig), 0);
+        test.assert_eq(ssh.sign_refused(ints, bytes), 0);
+        test.assert_eq(ssh.wants(ints), ssh.want_input());
+        test.assert_eq(ssh.failure(ints), 0);
+        ints[slot.i_want()] = ssh.want_signature();
+        test.assert_eq(ssh.to_sign(ints, bytes, out[0..ssh.sign_cap() - 1]), 0);
+        test.assert(ssh.to_sign(ints, bytes, out) > 0);
+        test.assert(wire.equal(ssh.refusal_tag(ssh.sign_given(ints, bytes, sig[0..63])), "ssh-bad-start"));
+        test.assert_eq(ssh.wants(ints), ssh.want_nothing());
+        test.assert_eq(ssh.start_with(ints, bytes, key[0..0], key, "", "u", key, 1), 0);
+        ints[slot.i_want()] = ssh.want_signature();
+        test.assert(wire.equal(ssh.refusal_tag(ssh.sign_refused(ints, bytes)), "ssh-signer-refused"));
+        test.assert(wire.equal(ssh.refusal_tag(ssh.failure(ints)), "ssh-signer-refused"));
+    }
+    return 0;
+}
+
+// Slice 7: 3,000 generated EXT_INFO messages to a client with no seed, in the clear as NEWKEYS of `none` would leave
+// it, after the first NEWKEYS or during the login: a count, then names and values of any length, a third of them
+// with `publickey-hostbound@openssh.com` and `0`. None traps; each is read, or ends the connection with a tagged refusal.
+fn test_generated_ext_info_never_traps() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let key = alloc_slice[r](32, byte_of(1));
+        let junk = alloc_slice[r](1200, byte_of(0));
+        let state = alloc_slice[r](1, 0x1b873593);
+        var read = 0;
+        var bound = 0;
+        var c = 0;
+        while c < 3000 {
+            ssh.start_with(ints, bytes, key[0..0], key, "", "u", key, 1);
+            ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
+            ints[slot.i_kex()] = slot.kex_idle();
+            slot.clear_flag(ints, slot.f_kexinit_sent());
+            if next(state) % 2 == 0 {
+                ints[slot.i_phase()] = slot.phase_service();
+            } else {
+                ints[slot.i_phase()] = slot.phase_auth();
+                slot.set_flag(ints, slot.f_request_sent());
+            }
+            var p = 6;
+            junk[5] = byte_of(wire.msg_ext_info());
+            let count = next(state) % 4;
+            p = wire.put_u32(junk, p, count + next(state) % 2);
+            var k = 0;
+            while k < count {
+                if next(state) % 3 == 0 {
+                    p = wire.put_string(junk, p, "publickey-hostbound@openssh.com");
+                    p = wire.put_string(junk, p, "0");
+                } else {
+                    let nl = next(state) % 40;
+                    p = wire.put_u32(junk, p, nl + next(state) % 2);
+                    p = p + nl;
+                    p = wire.put_u32(junk, p, next(state) % 20);
+                    p = p + next(state) % 20;
+                }
+                k = k + 1;
+            }
+            // Padded to a multiple of 8 in the clear.
+            let body = p - 6;
+            let pad = 4 + (8 - (10 + body) % 8) % 8;
+            let length = 1 + 1 + body + pad;
+            wire.put_u32(junk, 0, length);
+            junk[4] = byte_of(pad);
+            ssh.feed(ints, bytes, junk[0..4 + length]);
+            let f = ssh.failure(ints);
+            test.assert(f <= 0);
+            test.assert(!wire.equal(ssh.refusal_tag(f), "unknown"));
+            if f == 0 {
+                read = read + 1;
+            }
+            if ssh.hostbound(ints) {
+                bound = bound + 1;
+            }
+            c = c + 1;
+        }
+        test.assert(read >= 100);
+        test.assert(bound >= 50);
+    }
+    return 0;
+}

@@ -56,11 +56,13 @@ def in_terminal(command, term, columns, rows, read, write):
 
 
 def authorized_keys(path):
-    """The 32-byte Ed25519 keys of an `authorized_keys` file."""
+    """The 32-byte Ed25519 keys of an `authorized_keys` file, a certificate authority's (`cert-authority`) among them."""
     keys = []
     with open(path) as f:
         for line in f:
             parts = line.split()
+            if parts[:1] == ["cert-authority"]:
+                parts = parts[1:]
             if len(parts) >= 2 and parts[0] == "ssh-ed25519":
                 keys.append(base64.b64decode(parts[1])[19:51])
     return keys

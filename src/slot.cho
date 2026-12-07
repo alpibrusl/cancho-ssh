@@ -296,6 +296,11 @@ pub fn want_nothing() -> [] int {
     return 3;
 }
 
+// The client's, slice 7: the login is to be signed, and the host holds the key.
+pub fn want_signature() -> [] int {
+    return 5;
+}
+
 // The client's: is the server's host key one the host meant to reach? (`docs/client.md` section 2)
 pub fn want_host_key() -> [] int {
     return 4;
@@ -408,6 +413,34 @@ pub fn f_shell_wanted() -> [] int {
 
 pub fn f_close_owed() -> [] int {
     return 16777216;
+}
+
+// Slice 7's (`docs/client.md` section 11): the client has no seed and asks the host to sign (`want_signature`); it
+// logs in with a certificate; the server named `publickey-hostbound@openssh.com`; an EXT_INFO came after the first
+// NEWKEYS; one came before USERAUTH_SUCCESS.
+pub fn f_signer() -> [] int {
+    return 33554432;
+}
+
+pub fn f_certificate() -> [] int {
+    return 67108864;
+}
+
+pub fn f_hostbound() -> [] int {
+    return 134217728;
+}
+
+pub fn f_ext_after_newkeys() -> [] int {
+    return 268435456;
+}
+
+pub fn f_ext_in_auth() -> [] int {
+    return 536870912;
+}
+
+// Was `ext-info-c` offered? With no seed or with a certificate, and never otherwise.
+pub fn offers_ext_info[&i](ints: &i [int]) -> [] bool {
+    return has(ints, f_signer()) || has(ints, f_certificate());
 }
 
 pub fn has[&i](ints: &i [int], flag: int) -> [] bool {
@@ -550,8 +583,26 @@ pub fn b_mlkem_seed() -> [] int {
     return 1088;
 }
 
-pub fn fixed_len() -> [] int {
+// Slice 7's 1,092 bytes (`docs/client.md` section 11), zero on the server: the server's signature over the session
+// identifier, from the first exchange; the certificate's length (four bytes); the certificate.
+pub fn b_exchange_signature() -> [] int {
     return 1152;
+}
+
+pub fn b_certificate_len() -> [] int {
+    return 1216;
+}
+
+pub fn b_certificate() -> [] int {
+    return 1220;
+}
+
+pub fn certificate_cap() -> [] int {
+    return 1024;
+}
+
+pub fn fixed_len() -> [] int {
+    return 2244;
 }
 
 // The smallest and largest packet a host may size the buffers for. The smallest holds a client's KEXINIT, which is

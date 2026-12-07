@@ -116,7 +116,7 @@ tests/sha256_test.cho 5
 tests/wire_test.cho 6
 tests/cipher_test.cho 7
 tests/server_test.cho 25
-tests/client_test.cho 12
+tests/client_test.cho 16
 LIST
 fi
 

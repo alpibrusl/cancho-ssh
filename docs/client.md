@@ -1,7 +1,8 @@
 # An SSH client with no system under it
 
 > **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slices 1 to 5
-> built** (section 11): the key exchange, the host's question, the login with one Ed25519 key, one `exec` or `shell`
+> built** (section 11), **and slice 7**: an OpenSSH certificate, a host that signs, and `publickey-hostbound` (cancho-os's
+> `ssh-certificates.md` slice b). Slices 1 to 5 are: the key exchange, the host's question, the login with one Ed25519 key, one `exec` or `shell`
 > session with a terminal if asked, and re-keys either side starts, judged by Dropbear's, asyncssh's and paramiko's
 > servers here, OpenSSH's in CI and a lying server, and built for `aarch64-none-elf` and run under qemu against the same
 > real servers. Asked by the owner on 2026-12-05,
@@ -509,6 +510,115 @@ rules to enforce than to obey. No file near 2,000.
   KEXINIT is out, and a CLOSE owed not answered. The 21 others need a server that lies, input, a terminal or a window
   past 1 MiB, which a real server and this probe do not give; the gate's `hostile` and `interop` catch all 33.
 
+**Slice 7, as designed** **[choice]**, before code. It is cancho-os's `docs/ssh-certificates.md` slice b (decided by
+the owner on 2026-12-07): a client that does not hold the key it logs in with, a key that is a certificate, and a
+login bound to the server it is made for. With a seed and no certificate, the client is as it was, byte for byte.
+
+- **`start_with(ints, bytes, user_seed, user_public, certificate, user, entropy, pq)`**. `start` is `start_with` with no
+  certificate. `user_seed` is 32 bytes or none:
+  - **With none**, the client signs nothing itself: at the login it asks the host (`want_signature`, below).
+  - **`certificate`**, when not empty, is an OpenSSH `ssh-ed25519-cert-v01@openssh.com` blob, at most
+    `certificate_cap()` (1,024 bytes; one with a few principals and a `source-address` is about 600). The client
+    checks only what it must to send it: its type, and that the key it certifies is `user_public`. Anything else
+    is `ssh-bad-start` before anything is sent. The CA's signature, the dates and the principals are the server's
+    to judge, and the host's to choose.
+- **`ext-info-c`** (RFC 8308) is offered in the first KEXINIT when the client has no seed or has a certificate,
+  and only then. Such a client reads one `EXT_INFO` after the server's first NEWKEYS or before `USERAUTH_SUCCESS`;
+  anywhere else it is `ssh-unexpected-message`. A client that did not offer it passes one over, as before. If the message names `publickey-hostbound@openssh.com` with
+  version `0`, the login is **`publickey-hostbound-v00@openssh.com`** ([read] OpenSSH's `PROTOCOL`, section
+  2.5). That request is `publickey` with the server's host key blob added after the user's key. The signature
+  covers it too, so it is good for no other server. Every other extension is not read.
+- **The login with a certificate**: the request's algorithm and key are the certificate's name and blob. The signature
+  is `ssh-ed25519`, by the key the certificate certifies (OpenSSH's `PROTOCOL.certkeys`).
+- **`want_signature()`**, without a seed, comes once, at SERVICE_ACCEPT, in place of the request. The host reads:
+  - `to_sign(ints, bytes, out)`: the exact bytes RFC 4252 section 7 signs (the session identifier as a string, then
+    the request up to its signature), at most `sign_cap()` (1,400). It answers their length.
+  - `session_id(ints, bytes)`, `host_key(ints, bytes)` and `exchange_signature(ints, bytes)`: the server's Ed25519
+    signature over the session identifier, kept from the first exchange. These are `session-bind@openssh.com`'s
+    three values: a host checks that the server it means signed this session before it signs for it
+    (cancho-os's rule 2).
+
+  The host answers with `sign_given(ints, bytes, signature)`, which takes 64 bytes and sends the request, or with
+  `sign_refused(ints, bytes)`. A refusal ends the connection with a new code, **`ssh-signer-refused`** (-24), and
+  DISCONNECT reason 14 (no more authentication methods).
+- **The layout**: the fixed part grows from 1,152 to 2,244 bytes, for both roles (decision 2 of section 12):
+  - the server's exchange signature: 64 bytes;
+  - the certificate's length: 4;
+  - the certificate: 1,024.
+
+  Three flags are added: no seed, a certificate, and bound to the host. A host that sizes `bytes` with `bytes_len`
+  needs no change. cancho-os's parked sessions grow with it when it next moves `SSH_REF`.
+
+How it will be judged, written before the code:
+
+- **`tests/client_test.cho`**:
+  - `start_with` refuses a certificate over the cap, of another type, or for another key;
+  - `sign_given` refuses a signature of the wrong length; called with no `want_signature`, it and the others do
+    nothing;
+  - `sign_refused` ends the connection with `ssh-signer-refused`;
+  - with a seed and no certificate, the first KEXINIT is the same bytes as `start`'s.
+- **`scripts/minisshd.py`**, the server written from the RFCs, gains certificates and `EXT_INFO`. It checks each of
+  these with its own code:
+  - the CA's signature over the certificate;
+  - that the user is a principal;
+  - the user key's signature over the hostbound request, host key included.
+
+  Its new lies: a hostbound server whose request goes unbound; `EXT_INFO` twice; `EXT_INFO` at a wrong place.
+- **`scripts/client_interop.py`**: `examples/ssh` with `--certificate FILE` (a certificate made by `ssh-keygen -s`) and
+  `--signer`. `--signer` is the example signing for itself only through `want_signature`, after it verified
+  `exchange_signature` over `session_id` by `host_key`, as cancho-os's kernel will. The servers:
+  - **OpenSSH's `sshd`**, with `TrustedUserCAKeys`, where it is installed (CI). It logs in. Its log names
+    `publickey-hostbound-v00@openssh.com` and the certificate's key ID **[to see]**. It refuses a certificate whose
+    principal is another user, one whose window has passed, and one whose `source-address` is not 127.0.0.1.
+  - **asyncssh's**, with a `cert-authority` line. It logs in with a certificate. It has no hostbound, so the request
+    is plain `publickey`.
+  - Dropbear's and paramiko's have no certificates; they are not asked.
+- **Mutants**: the host key left out of the signed bytes; the certificate's name sent with the plain key; `ext-info-c`
+  offered with a seed and no certificate; hostbound used when the server did not name it. Each must be caught.
+
+**Slice 7, as built** **[measured]**, with the compiler of `cancho.toml`'s pin, on Linux x86-64:
+
+- **Code**: 739 lines added and 52 changed across 16 files. The package is 5,335 lines, and no file is near 2,000 (`slot.cho`
+  891, `client.cho` 849). `auth_client.cho` builds the request in one place, `request_body`, for the four
+  shapes: plain or certificate, and bound or not. The client's own signature and the host's are over the same bytes,
+  `signed_bytes`.
+- **`tests/client_test.cho`**: 16 tests, four new:
+  - `start_with`'s refusals;
+  - `ext-info-c` in the list only with no seed or a certificate;
+  - the signer's three calls inert without `want_signature`;
+  - 3,000 generated EXT_INFO messages, none trapping, at least 100 read and 50 bound.
+
+  The recorded exchanges still replay byte for byte: with a seed and no certificate, nothing changed on the wire.
+  `wire_test`'s count of tagged refusals moves to -24.
+- **`scripts/client_hostile.py`**: nine cases more, all passing. `minisshd.py` checks with its own code a
+  certificate made by `ssh-keygen -s` (the CA's signature, the type, the principal) and the bound request's host key.
+  Its log names the certificate's key ID and serial. The cases:
+  - a certificate signed by the client, and signed by the host;
+  - a plain key signed by the host;
+  - bound, with and without a certificate, and signed either way;
+  - a seed and no certificate, where nothing is offered and nothing is bound;
+  - `EXT_INFO` twice;
+  - `EXT_INFO` after the login.
+
+  A case first written as "a plain key where the server wants a certificate" was dropped. It showed only that the
+  lying server hangs up, which the client cannot tell from any other end, so it judged the server and not the client.
+- **`scripts/client_interop.py`**, asyncssh 2.24.2 here: a certificate logs in with the client signing and with the host
+  signing, unbound since it has no hostbound. One for another principal is refused, and so is one whose window has
+  passed. OpenSSH's checks (bound, its log, and three refusals) need `sshd`, which is not installed here: they are
+  CI's, and **[to see]** until its run.
+- **Mutants**: seven new, each caught:
+  - the bound login naming the user's key where the server's goes;
+  - the certificate sent under the plain key's name;
+  - `ext-info-c` offered with a seed and no certificate;
+  - bound when the server did not name it (caught by asyncssh, which refuses the method);
+  - a client with no seed signing all the same;
+  - the server's signature over the session not kept (the host refuses to sign);
+  - EXT_INFO taken any number of times.
+
+  One mutant of slice 3, "the login's signature is not over the session identifier", followed its line into
+  `signed_bytes`, and is caught there.
+- **The gate**: every stage passes here, OpenSSH's parts skipped as before.
+
 ## 12. Decisions, taken
 
 The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as it was proposed:
@@ -530,7 +640,7 @@ The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as i
 ## 13. What this does not design
 
 Passwords and keyboard-interactive; more than one key or a key agent; RSA and ECDSA (host or user); OpenSSH's
-certificates; forwarding of ports, agents or X11; subsystems (SFTP), `scp`; compression; a second channel;
-`ext-info` and `server-sig-algs` (only needed for RSA); a terminal in raw mode on Linux or macOS (cancho's standard
+host certificates (a user certificate is slice 7; a host one is cancho-os's slice d); forwarding of ports, agents or X11; subsystems (SFTP), `scp`; compression; a second channel;
+`server-sig-algs` (only needed for RSA; `ext-info` is read since slice 7, for `publickey-hostbound` alone); a terminal in raw mode on Linux or macOS (cancho's standard
 library has no call to set one **[measured]**: no `termios` or raw-mode function in `std/`); the login's signatures
 made post-quantum (Ed25519 still, as on the server, [`design.md`](design.md) section 10).

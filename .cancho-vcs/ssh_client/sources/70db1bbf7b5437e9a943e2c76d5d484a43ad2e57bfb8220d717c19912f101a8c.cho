@@ -19,6 +19,8 @@ import ssh_wire as wire;
 //         wants(ints):
 //             want_input     read from the server, feed(ints, bytes, data)
 //             want_host_key  is host_key(ints, bytes) the server meant? host_decide(ints, bytes, accept)
+//             want_signature (slice 7, no seed) sign to_sign(ints, bytes, out), or not: sign_given(ints, bytes, sig),
+//                            sign_refused(ints, bytes)
 //             want_data      received(ints, bytes) of stream(ints) (output, errors, or the server's banner);
 //                            consume(ints, bytes, n)
 //             want_nothing   the connection is over (failure(ints) says why): close, forget(ints, bytes)
@@ -277,7 +279,10 @@ fn dispatch[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] i
         return wire.unexpected_message();
     }
     if kind == wire.msg_ext_info() {
-        // Sent only to a client that offered `ext-info-c`, which this one does not; passed over if it comes.
+        // Sent only to a client that offered `ext-info-c` (slice 7); passed over, as before, by one that did not.
+        if slot.offers_ext_info(ints) {
+            return auth.on_ext_info(ints, bytes, at, n);
+        }
         return 0;
     }
     if kind == wire.msg_service_accept() {
@@ -407,13 +412,53 @@ fn run[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
 // know, different for every connection; `pq` one of `pq_off()`, `pq_offer()` (the default a host should choose) and
 // `pq_require()`. The identification line and KEXINIT are in `pending` after it.
 pub fn start[&i, &b, &s, &p, &u, &e](ints: &!i [int], bytes: &!b [byte], user_seed: &s [byte], user_public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int) -> [] int {
+    if len(user_seed) != 32 {
+        return wire.bad_start();
+    }
+    return start_with(ints, bytes, user_seed, user_public, "", user, entropy, pq);
+}
+
+pub fn want_signature() -> [] int {
+    return slot.want_signature();
+}
+
+pub fn certificate_cap() -> [] int {
+    return slot.certificate_cap();
+}
+
+pub fn sign_cap() -> [] int {
+    return auth.sign_cap();
+}
+
+// Is `cert` an `ssh-ed25519-cert-v01@openssh.com` blob for `public`? Its type, its nonce, and the key it certifies;
+// the rest is the server's to judge (`docs/client.md` section 11, slice 7).
+fn certifies[&c, &p](cert: &c [byte], public: &p [byte]) -> [] bool {
+    if len(cert) < 108 || len(cert) > slot.certificate_cap() {
+        return false;
+    }
+    if wire.string_len(cert, 0) != 32 || !wire.equal(cert[4..36], "ssh-ed25519-cert-v01@openssh.com") {
+        return false;
+    }
+    if wire.string_len(cert, 36) != 32 || wire.string_len(cert, 72) != 32 {
+        return false;
+    }
+    return wire.equal(cert[76..108], public);
+}
+
+// `start`, and slice 7's two ways more: `user_seed` empty, and the host signs the login (`want_signature`); `certificate`
+// not empty, an OpenSSH certificate of `user_public` (at most `certificate_cap()`), presented in place of the key. With
+// either, `ext-info-c` is offered and the login is bound to the server when it says it can be.
+pub fn start_with[&i, &b, &s, &p, &c, &u, &e](ints: &!i [int], bytes: &!b [byte], user_seed: &s [byte], user_public: &p [byte], certificate: &c [byte], user: &u [byte], entropy: &e [byte], pq: int) -> [] int {
     if len(ints) < slot.ints_len() || len(bytes) < slot.bytes_len(slot.packet_min()) {
         return wire.bad_start();
     }
-    if len(user_seed) != 32 || len(user_public) != 32 || len(entropy) != 32 {
+    if len(user_seed) != 32 && len(user_seed) != 0 || len(user_public) != 32 || len(entropy) != 32 {
         return wire.bad_start();
     }
     if len(user) < 1 || len(user) > slot.user_cap() || pq < kexc.pq_off() || pq > kexc.pq_require() {
+        return wire.bad_start();
+    }
+    if len(certificate) != 0 && !certifies(certificate, user_public) {
         return wire.bad_start();
     }
     var k = 0;
@@ -434,7 +479,16 @@ pub fn start[&i, &b, &s, &p, &u, &e](ints: &!i [int], bytes: &!b [byte], user_se
     ints[slot.i_role()] = slot.role_client();
     ints[slot.i_pq()] = pq;
     ints[slot.i_exit_status()] = -1;
-    copy_into(bytes[slot.b_seed()..slot.b_seed() + 32], user_seed);
+    if len(user_seed) == 32 {
+        copy_into(bytes[slot.b_seed()..slot.b_seed() + 32], user_seed);
+    } else {
+        slot.set_flag(ints, slot.f_signer());
+    }
+    if len(certificate) != 0 {
+        wire.put_u32(bytes, slot.b_certificate_len(), len(certificate));
+        copy_into(bytes[slot.b_certificate()..slot.b_certificate() + len(certificate)], certificate);
+        slot.set_flag(ints, slot.f_certificate());
+    }
     copy_into(bytes[slot.b_host_public()..slot.b_host_public() + 32], user_public);
     copy_into(bytes[slot.b_generator()..slot.b_generator() + 32], entropy);
     copy_into(bytes[slot.b_user()..slot.b_user() + len(user)], user);
@@ -515,6 +569,63 @@ pub fn host_decide[&i, &b](ints: &!i [int], bytes: &!b [byte], accept: bool) -> 
     }
     ints[slot.i_want()] = slot.want_input();
     return run(ints, bytes);
+}
+
+// ---- The host that signs (slice 7) ----
+
+// The session identifier, 32 bytes, once the first exchange is over.
+pub fn session_id[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    return bytes[slot.b_session_id()..slot.b_session_id() + 32];
+}
+
+// The server's Ed25519 signature over the session identifier by `host_key`, from the first exchange: with the two
+// above, what a host checks before it signs for this server (`session-bind@openssh.com`'s three values).
+pub fn exchange_signature[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    return bytes[slot.b_exchange_signature()..slot.b_exchange_signature() + 64];
+}
+
+// Is the login bound to this server (`publickey-hostbound-v00@openssh.com`)? Known at `want_signature`.
+pub fn hostbound[&i](ints: &i [int]) -> [] bool {
+    return slot.has(ints, slot.f_hostbound());
+}
+
+// At `want_signature`: the bytes the login's signature is over, into `out` (at least `sign_cap()`). Answers their
+// length; 0 when nothing is to be signed.
+pub fn to_sign[&i, &b, &o](ints: &i [int], bytes: &b [byte], out: &!o [byte]) -> [] int {
+    if ints[slot.i_want()] != slot.want_signature() || len(out) < auth.sign_cap() {
+        return 0;
+    }
+    return auth.signed_bytes(ints, bytes, out);
+}
+
+// The host's signature (64 bytes, Ed25519, by the key the login presents) over `to_sign`: the request goes.
+pub fn sign_given[&i, &b, &s](ints: &!i [int], bytes: &!b [byte], signature: &s [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if ints[slot.i_want()] != slot.want_signature() {
+        return 0;
+    }
+    if len(signature) != 64 {
+        return fail(ints, bytes, wire.bad_start());
+    }
+    let sent = auth.send_signed(ints, bytes, signature);
+    if sent < 0 {
+        return fail(ints, bytes, sent);
+    }
+    ints[slot.i_want()] = slot.want_input();
+    return run(ints, bytes);
+}
+
+// The host will not sign: the connection ends with `ssh-signer-refused`.
+pub fn sign_refused[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if ints[slot.i_want()] != slot.want_signature() {
+        return 0;
+    }
+    return fail(ints, bytes, wire.signer_refused());
 }
 
 // The exchange agreed: 2 `mlkem768x25519-sha256`, 1 `curve25519-sha256`, 0 before one is.

@@ -130,6 +130,11 @@ pub fn command_too_long() -> [] int {
     return -23;
 }
 
+// The client's, slice 7: the host would not sign the login (`sign_refused`).
+pub fn signer_refused() -> [] int {
+    return -24;
+}
+
 // The stable name of a refusal code.
 pub fn refusal_tag(code: int) -> [] &static [byte] {
     if code == 0 {
@@ -204,6 +209,9 @@ pub fn refusal_tag(code: int) -> [] &static [byte] {
     if code == -23 {
         return "ssh-command-too-long";
     }
+    if code == -24 {
+        return "ssh-signer-refused";
+    }
     return "unknown";
 }
 
@@ -227,7 +235,7 @@ pub fn disconnect_reason(code: int) -> [] int {
     if code == host_closed() {
         return 11;
     }
-    if code == auth_tries() || code == auth_refused() {
+    if code == auth_tries() || code == auth_refused() || code == signer_refused() {
         return 14;
     }
     if code == channel_refused() || code == command_too_long() {
