@@ -410,17 +410,23 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 - `src/client.cho` at 738 lines (`shell`, `terminal`, `rekey_after`, `exchanges`, and `rekey_due`, called after every
   packet and every `write`), `src/channel_client.cho` at 412 (`held`, the answers owed and `pay`, `pty-req`, `shell`,
   the CLOSE owed), `src/slot.cho` at 840 (the places above, `count_for_rekey`), `src/channel.cho`'s `open_to_send` one
-  condition longer, and `examples/ssh` at 622. The layout is as designed: `ints_len()` 388, `fixed_len()` 1,152.
+  condition longer, and `examples/ssh` at 641. The layout is as designed: `ints_len()` 388, `fixed_len()` 1,152.
 - **`require` against a server without the hybrid** was already shown, by slice 2's rows (Dropbear here; the lying
   server's "no hybrid, and the client requires it"), and is not shown again.
-- `scripts/client_interop.py`: 63 checks here, 10 s with the build. With each of the three servers here: 6,000 lines
+- `scripts/client_interop.py`: 66 checks here, 10 s with the build. With each of the three servers here: 6,000 lines
   through `cat` under `--rekey 16384` (11 to 15 exchanges, the lines back byte for byte), 2.7 MB of output alone
   under 64 KiB and 700 KB of input alone under 32 KiB (each way counts on its own), a shell given `echo` and `exit 3`,
   and `test -t 0`, `$TERM` and `stty size` under `--terminal xterm-256color --size 100x30` (a terminal, the name,
-  `30 100`, with the terminal's `\r\n`). **Two things CI's container showed** **[measured]**: its `tty` (Ubuntu
-  26.04's) writes no newline after the name, so the check asks `test -t 0`; and Dropbear, in the mount namespace that
-  gives it the test's home, could not use the pseudo-terminal it opened ("/dev/pts/0: No such file or directory"),
-  so the namespace mounts `/dev/pts` of its own and binds its `ptmx` over `/dev/ptmx` (`scripts/servers.py`). And re-keys the server starts, under its own limit of 16 KiB: asyncssh 13 exchanges;
+  `30 100`, with the terminal's `\r\n`), and `cat` under a terminal given `typed\npartial`, which must end. **Two
+  things CI's container showed** **[measured]**: its `tty` (Ubuntu 26.04's) writes no newline after the name, so the
+  check asks `test -t 0`; and Dropbear 2025.89 closes a terminal when the channel's `EOF` comes (its pty's channel is
+  no longer two-way, `bidir_fd` 0 where 2022.83 had 1, so the `EOF` closes the master, not half of it): the client's
+  `EOF`, sent at once when there is no input, came before the command had made the terminal its own, and the command
+  failed ("ioctl(TIOCSCTTY): Input/output error", "/dev/pts/0: No such file or directory"). **Corrected:** that was
+  first taken for the container's pseudo-terminals, and a `/dev/pts` of the namespace's own did not change it. Under
+  a terminal `examples/ssh` now ends its input as a person at one does, with Ctrl-D sent as data (twice when the
+  input does not end a line), and sends no channel `EOF`; the lying server takes a Ctrl-D at a line's start as the
+  end and an `EOF` under a terminal as a fault. And re-keys the server starts, under its own limit of 16 KiB: asyncssh 13 exchanges;
   **paramiko starts one and no more** under its `REKEY_BYTES`, so that check asks for one; Dropbear's limit is fixed
   when it is built; OpenSSH's `RekeyLimit` in CI.
 - **A re-key is not at the limit, but after it and what was on its way** **[measured]**: the server goes on sending

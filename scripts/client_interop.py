@@ -96,6 +96,9 @@ def main():
     sent_lines = b"".join(b"line %06d of the re-key check, padded to be long enough to count\n" % k for k in range(6000))
     with open(lines, "wb") as f:
         f.write(sent_lines)
+    typed_line = os.path.join(work, "typed_line")
+    with open(typed_line, "wb") as f:
+        f.write(b"typed\npartial")
     shell_input = os.path.join(work, "shell_input")
     with open(shell_input, "wb") as f:
         f.write(b"echo hi from the shell\nexit 3\n")
@@ -189,6 +192,11 @@ def main():
                         check("%s: a terminal, its name and its size" % label,
                               code == 0 and out.endswith(b"terminal\r\nxterm-256color\r\n30 100\r\n"),
                               told(code, out, err, server))
+                        # With a terminal the input is ended by Ctrl-D, as typed, not by the channel's EOF (which Dropbear
+                        # 2025.89 answers by closing the terminal): twice when it does not end a line.
+                        code, out, err = run(server, "offer", ["cat; echo done"], input=typed_line, extra=["--terminal", "xterm"])
+                        check("%s: a terminal's input ends with Ctrl-D, at a line's end and in the middle of one" % label,
+                              code == 0 and b"partial" in out and out.endswith(b"done\r\n"), told(code, out, err, server))
                         code, out, err = run(server, "offer", ["echo", "hello"], key=other)
                         check("%s: a user key the server does not know is refused" % label,
                               code == 255 and out == b"" and "refused: ssh-auth-refused" in err, told(code, out, err, server))

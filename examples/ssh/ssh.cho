@@ -11,7 +11,7 @@ edition 9;
 // Slices 3 and 4 (`docs/client.md` section 11): it does the key exchange, asks `<known-hosts-file>` about the
 // server's key, logs in as `<user>` with the key, runs the command (its words joined by spaces, as `ssh` does), or a
 // shell with `--shell`, writes its output to standard output and its errors to standard error, and exits with its
-// status. Its input is `--input FILE`, sent and then ended, or nothing (as `ssh -n`). With neither a command nor
+// status. Its input is `--input FILE`, sent and then ended (by Ctrl-D under a terminal), or nothing (as `ssh -n`). With neither a command nor
 // `--shell` it logs in and disconnects. `--terminal NAME` asks for a terminal of that name (`pty-req`), of
 // `--size` (80x24 when not said); this side's own terminal is left as it is, since cancho has no raw mode (section
 // 13). `--rekey BYTES` re-keys after that many bytes either way, as OpenSSH's `RekeyLimit`, and the number of key
@@ -140,16 +140,25 @@ fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
 
 // One connection, from the first byte to the last: answers why it ended (a refusal, `ssh.refusal_tag`), 0 if it ended
 // the ordinary way, or 1 if the socket ended first. `ints` and `bytes` were started (`ssh.start`), and the command
-// given; `input` is what to send it, then EOF. The socket is non-blocking and the loop waits on a poller only when
+// given; `input` is what to send it, then EOF: with a terminal (`in_terminal`), the end of the input is the terminal's
+// own, Ctrl-D sent as data (twice when the input does not end a line, the first ending the line), not the channel's
+// EOF, as a person at a terminal ends it; a server may close the terminal itself on the channel's EOF (Dropbear
+// 2025.89 does, before the command has taken it: `docs/client.md`, slice 4 as built). The socket is non-blocking and the loop waits on a poller only when
 // nothing moved: it never waits to read while it could still write (input the server's window takes, or packets
 // the socket takes), so a server that keeps the input until it has more (a buffered pipe) is not waited on for
 // ever (`docs/client.md` section 11).
-fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool) -> [io_write, err_write, conn_read, conn_write, poll] int {
+fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool, in_terminal: bool) -> [io_write, err_write, conn_read, conn_write, poll] int {
     var going = true;
     var exchanged = false;
     var socket_ended = false;
     var eof = false;
     var written = 0;
+    // With a terminal: how many Ctrl-D the end of the input needs, and how many were taken.
+    var ends = 1;
+    if len(input) > 0 && input[len(input) - 1] != byte_of('\n') {
+        ends = 2;
+    }
+    var ended_with = 0;
     // What was read from the socket and not yet taken: `inq[from..to]`.
     var from = 0;
     var to = 0;
@@ -166,6 +175,7 @@ fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [in
                 region r {
                     let line = alloc_slice[r](96, byte_of(0));
                     let events = alloc_slice[r](8, 0);
+                    let ctrl_d = alloc_slice[r](2, byte_of(4));
                     while going {
                         var moved = false;
                         var blocked = false;
@@ -177,7 +187,16 @@ fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [in
                                     moved = true;
                                 }
                             }
-                            if written == len(input) {
+                            if written == len(input) && in_terminal {
+                                let took = ssh.write(ints, bytes, ctrl_d[ended_with..ends]);
+                                if took > 0 {
+                                    ended_with = ended_with + took;
+                                    moved = true;
+                                }
+                                if ended_with == ends {
+                                    eof = true;
+                                }
+                            } else if written == len(input) {
                                 ssh.send_eof(ints, bytes);
                                 eof = true;
                                 moved = true;
@@ -369,7 +388,7 @@ fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net: &n 
                                 ended = begin(contents(iw), contents(bw), command, terminal, opts);
                             }
                             if ended == 0 {
-                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, runs);
+                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, runs, len(terminal) > 0);
                             }
                             let exit = ssh.exit_status(contents(iw));
                             let exchanges = ssh.exchanges(contents(iw), contents(bw));

@@ -400,7 +400,8 @@ class Liar:
         assert request.u32() == 5
         kind = request.string()
         assert request.byte() == 1
-        if kind == b"pty-req":
+        terminal = kind == b"pty-req"
+        if terminal:
             term, columns, rows, width, height, modes = request.string(), request.u32(), request.u32(), request.u32(), request.u32(), request.string()
             assert request.at == len(request.data) and (width, height, modes) == (0, 0, b"\0")
             self.log.append("pty-req %s %dx%d" % (term.decode(), columns, rows))
@@ -432,7 +433,8 @@ class Liar:
         if "debug_in_session" in lie:
             self.send(bytes([4]) + b"\1" + string(b"a debug message") + string(b""))
             self.send(bytes([2]) + string(b"ignored"))
-        # The input, until the client's EOF.
+        # The input, until the client's EOF; under a terminal, until a Ctrl-D at a line's start, as a terminal's line
+        # discipline ends it (the client sends no EOF there: Dropbear 2025.89 closes the terminal on one).
         given = b""
         while True:
             p = self.next_message()
@@ -441,14 +443,18 @@ class Liar:
                 d.byte()
                 d.u32()
                 given += d.string()
+                if terminal and given.endswith(b"\4") and (len(given) == 1 or given[-2:-1] in (b"\n", b"\4")):
+                    given = given.replace(b"\4", b"")
+                    break
             elif p[0] == 96:
+                assert not terminal, "the channel's EOF under a terminal"
                 break
             elif p[0] == 20:
                 if not self.client_rekey(p):
                     return
             elif p[0] != 93:
                 raise AssertionError("expected data or EOF, got %d" % p[0])
-        self.log.append("input %d bytes, then EOF" % len(given))
+        self.log.append("input %d bytes, then %s" % (len(given), "Ctrl-D" if terminal else "EOF"))
         target = 7 if "other_channel" in lie else chan
         for k in range(0, len(given), 30000):
             self.send(bytes([94]) + u32(target) + string(given[k:k + 30000]))
