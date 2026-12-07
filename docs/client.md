@@ -416,8 +416,11 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 - `scripts/client_interop.py`: 63 checks here, 10 s with the build. With each of the three servers here: 6,000 lines
   through `cat` under `--rekey 16384` (11 to 15 exchanges, the lines back byte for byte), 2.7 MB of output alone
   under 64 KiB and 700 KB of input alone under 32 KiB (each way counts on its own), a shell given `echo` and `exit 3`,
-  and `tty`, `$TERM` and `stty size` under `--terminal xterm-256color --size 100x30` (`/dev/pts/0`, the name, `30 100`,
-  with the terminal's `\r\n`). And re-keys the server starts, under its own limit of 16 KiB: asyncssh 13 exchanges;
+  and `test -t 0`, `$TERM` and `stty size` under `--terminal xterm-256color --size 100x30` (a terminal, the name,
+  `30 100`, with the terminal's `\r\n`). **Two things CI's container showed** **[measured]**: its `tty` (Ubuntu
+  26.04's) writes no newline after the name, so the check asks `test -t 0`; and Dropbear, in the mount namespace that
+  gives it the test's home, could not use the pseudo-terminal it opened ("/dev/pts/0: No such file or directory"),
+  so the namespace mounts `/dev/pts` of its own and binds its `ptmx` over `/dev/ptmx` (`scripts/servers.py`). And re-keys the server starts, under its own limit of 16 KiB: asyncssh 13 exchanges;
   **paramiko starts one and no more** under its `REKEY_BYTES`, so that check asks for one; Dropbear's limit is fixed
   when it is built; OpenSSH's `RekeyLimit` in CI.
 - **A re-key is not at the limit, but after it and what was on its way** **[measured]**: the server goes on sending

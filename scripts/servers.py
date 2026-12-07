@@ -149,15 +149,18 @@ class Dropbear(Base):
             cmd += ["-b", self.write_file("banner", self.banner)]
         if self.logins and can_unshare():
             # A home of the test's, with the key in `.ssh/authorized_keys`, bound over root's in a mount namespace that
-            # only this server and its sessions see.
+            # only this server and its sessions see. The namespace has its own pseudo-terminals too (`/dev/pts` and the
+            # `/dev/ptmx` that opens them): in CI's container the ones it was given were opened from one place and
+            # looked for in another ("/dev/pts/0: No such file or directory"), and a session's terminal failed.
             home = os.path.join(self.dir, "dropbear_home")
             os.makedirs(os.path.join(home, ".ssh"), exist_ok=True)
             shutil.copy(self.authorized(), os.path.join(home, ".ssh", "authorized_keys"))
             os.chmod(os.path.join(home, ".ssh"), 0o700)
             os.chmod(os.path.join(home, ".ssh", "authorized_keys"), 0o600)
             real = pwd.getpwuid(0).pw_dir
-            cmd = ["unshare", "-m", "--propagation", "private", "sh", "-c", 'mount --bind "$1" "$2" && shift 2 && exec "$@"',
-                   "sh", home, real] + cmd
+            script = ('mount --bind "$1" "$2" && mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts'
+                      ' && mount --bind /dev/pts/ptmx /dev/ptmx && shift 2 && exec "$@"')
+            cmd = ["unshare", "-m", "--propagation", "private", "sh", "-c", script, "sh", home, real] + cmd
         else:
             self.logins = False
         return self.start(cmd)

@@ -182,10 +182,12 @@ def main():
                         code, out, err = run(server, "offer", input=shell_input, extra=["--shell"])
                         check("%s: a shell, its input, and its exit status" % label,
                               code == 3 and out == b"hi from the shell\n", told(code, out, err, server))
-                        code, out, err = run(server, "offer", ["tty; echo $TERM; stty size"],
+                        # `test -t 0`, not `tty`, whose newline some systems leave out; what a server writes on the terminal
+                        # before the command (OpenSSH's debug lines, as root) comes before it.
+                        code, out, err = run(server, "offer", ["test -t 0 && echo terminal; echo $TERM; stty size"],
                                              extra=["--terminal", "xterm-256color", "--size", "100x30"])
                         check("%s: a terminal, its name and its size" % label,
-                              code == 0 and out.startswith(b"/dev/") and out.endswith(b"\r\nxterm-256color\r\n30 100\r\n"),
+                              code == 0 and out.endswith(b"terminal\r\nxterm-256color\r\n30 100\r\n"),
                               told(code, out, err, server))
                         code, out, err = run(server, "offer", ["echo", "hello"], key=other)
                         check("%s: a user key the server does not know is refused" % label,
