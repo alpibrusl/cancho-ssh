@@ -97,6 +97,13 @@ MUTANTS = [
     ("client: a shell is asked for as exec", "src/channel_client.cho", 'p = wire.put_string(m, p, "shell");', 'p = wire.put_string(m, p, "exec");', "client_hostile.py"),
     ("client: the terminal's columns are sent as its rows", "src/channel_client.cho", "p = wire.put_u32(m, p, ints[slot.i_columns()]);", "p = wire.put_u32(m, p, ints[slot.i_rows()]);", "client_hostile.py"),
     ("client: an answer more than was asked for is taken", "src/channel_client.cho", "    if !slot.has(ints, slot.f_exec_sent()) || slot.has(ints, slot.f_exec_granted()) {", "    if !slot.has(ints, slot.f_exec_sent()) {", "client_hostile.py"),
+    ("cert: the reserved field is not empty", "src/cert.cho", "    at = wire.put_u32(out, at, 0);\n    at = put_key_blob(", "    at = wire.put_u32(out, at, 1);\n    at = put_key_blob(", UNIT),
+    ("cert: a certificate is good in the second it ends", "src/cert.cho", "    return hi > now_hi || hi == now_hi && lo > now_lo;", "    return hi > now_hi || hi == now_hi && lo >= now_lo;", UNIT),
+    ("cert: any critical option is known", "src/cert.cho", '            known = wire.equal(name, "force-command") || wire.equal(name, "source-address");', "            known = true;", UNIT),
+    ("cert: a principal not listed is taken", "src/cert.cho", "    if !names(blob, f, principal) {\n        return not_named();", "    if !names(blob, f, principal) {\n        return 0;", UNIT),
+    ("cert: bytes after the signature are taken", "src/cert.cho", "    if at + 87 != len(blob) {", "    if at + 87 > len(blob) {", UNIT),
+    ("cert: options out of order are made", "src/cert.cho", "            if strict && last >= 0 && !before(", "            if false && strict && last >= 0 && !before(", UNIT),
+    ("cert: another CA's certificate is taken", "src/cert.cho", "    if len(ca) < 32 || !wire.equal(blob[f[f_ca()]..f[f_ca()] + 32], ca[0..32]) {\n        return other_ca();", "    if len(ca) < 32 {\n        return other_ca();", UNIT),
     ("example: a banner's control bytes reach the terminal", "examples/ssh/ssh.cho", "                    clean[k] = byte_of('?');", "                    clean[k] = byte_of(c);", "client_hostile.py"),
 ]
 

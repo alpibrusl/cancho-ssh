@@ -1,0 +1,587 @@
+edition 7;
+module ssh_cert;
+import std.ed25519;
+import ssh_wire as wire;
+
+// OpenSSH's Ed25519 certificates (`ssh-ed25519-cert-v01@openssh.com`), read, checked and made (docs/certificates.md).
+// Pure: given bytes it says what they are, and no bytes make it trap. 64-bit numbers are two halves of 32 bits.
+
+// ---- What `read` finds, as indices of its `f` ----
+
+pub fn facts() -> [] int {
+    return 21;
+}
+
+pub fn f_nonce() -> [] int {
+    return 0;
+}
+
+pub fn f_nonce_len() -> [] int {
+    return 1;
+}
+
+// where the certified key's 32 bytes are
+pub fn f_key() -> [] int {
+    return 2;
+}
+
+pub fn f_serial_hi() -> [] int {
+    return 3;
+}
+
+pub fn f_serial_lo() -> [] int {
+    return 4;
+}
+
+// 1 a user's certificate, 2 a host's
+pub fn f_kind() -> [] int {
+    return 5;
+}
+
+pub fn f_key_id() -> [] int {
+    return 6;
+}
+
+pub fn f_key_id_len() -> [] int {
+    return 7;
+}
+
+// the principals' strings, without the string around them
+pub fn f_principals() -> [] int {
+    return 8;
+}
+
+pub fn f_principals_len() -> [] int {
+    return 9;
+}
+
+pub fn f_after_hi() -> [] int {
+    return 10;
+}
+
+pub fn f_after_lo() -> [] int {
+    return 11;
+}
+
+pub fn f_before_hi() -> [] int {
+    return 12;
+}
+
+pub fn f_before_lo() -> [] int {
+    return 13;
+}
+
+pub fn f_critical() -> [] int {
+    return 14;
+}
+
+pub fn f_critical_len() -> [] int {
+    return 15;
+}
+
+pub fn f_extensions() -> [] int {
+    return 16;
+}
+
+pub fn f_extensions_len() -> [] int {
+    return 17;
+}
+
+// where the CA's 32-byte key is
+pub fn f_ca() -> [] int {
+    return 18;
+}
+
+// how many bytes the signature is over
+pub fn f_signed() -> [] int {
+    return 19;
+}
+
+// where the signature's 64 bytes are
+pub fn f_signature() -> [] int {
+    return 20;
+}
+
+pub fn user() -> [] int {
+    return 1;
+}
+
+pub fn host() -> [] int {
+    return 2;
+}
+
+pub fn type_name() -> [] &static [byte] {
+    return "ssh-ed25519-cert-v01@openssh.com";
+}
+
+// ---- Answers ----
+
+pub fn malformed() -> [] int {
+    return -1;
+}
+
+pub fn wrong_type() -> [] int {
+    return -2;
+}
+
+pub fn bad_key() -> [] int {
+    return -3;
+}
+
+pub fn bad_kind() -> [] int {
+    return -4;
+}
+
+pub fn bad_ca() -> [] int {
+    return -5;
+}
+
+pub fn out_of_order() -> [] int {
+    return -6;
+}
+
+pub fn no_room() -> [] int {
+    return -7;
+}
+
+pub fn bad_number() -> [] int {
+    return -8;
+}
+
+pub fn bad_signature() -> [] int {
+    return -9;
+}
+
+pub fn other_ca() -> [] int {
+    return -10;
+}
+
+pub fn not_named() -> [] int {
+    return -11;
+}
+
+pub fn not_yet() -> [] int {
+    return -12;
+}
+
+pub fn expired() -> [] int {
+    return -13;
+}
+
+pub fn unknown_critical() -> [] int {
+    return -14;
+}
+
+pub fn wrong_kind() -> [] int {
+    return -15;
+}
+
+pub fn tag(code: int) -> [] &static [byte] {
+    if code == 0 {
+        return "cert.ok";
+    } else if code == -1 {
+        return "cert.malformed";
+    } else if code == -2 {
+        return "cert.type";
+    } else if code == -3 {
+        return "cert.key";
+    } else if code == -4 {
+        return "cert.kind";
+    } else if code == -5 {
+        return "cert.ca-key";
+    } else if code == -6 {
+        return "cert.order";
+    } else if code == -7 {
+        return "cert.room";
+    } else if code == -8 {
+        return "cert.number";
+    } else if code == -9 {
+        return "cert.signature";
+    } else if code == -10 {
+        return "cert.other-ca";
+    } else if code == -11 {
+        return "cert.principal";
+    } else if code == -12 {
+        return "cert.not-yet";
+    } else if code == -13 {
+        return "cert.expired";
+    } else if code == -14 {
+        return "cert.critical";
+    } else if code == -15 {
+        return "cert.wrong-kind";
+    }
+    return "cert.unknown";
+}
+
+// ---- Reading ----
+
+// The end of the string at `at`, or -1 if it is not whole.
+fn after_string[&b](b: &b [byte], at: int) -> [] int {
+    let n = wire.string_len(b, at);
+    if n < 0 {
+        return -1;
+    }
+    return at + 4 + n;
+}
+
+// Is `body` strings and nothing else?
+fn names_well_made[&b](body: &b [byte]) -> [] bool {
+    var at = 0;
+    while at >= 0 && at < len(body) {
+        at = after_string(body, at);
+    }
+    return at == len(body);
+}
+
+// Is `body` pairs of a name and a value, both strings, and nothing else? With `strict`, the names in lexical order
+// of their bytes and none twice.
+fn options_well_made[&b](body: &b [byte], strict: bool) -> [] bool {
+    var at = 0;
+    var last = -1;
+    var last_len = 0;
+    var good = true;
+    while good && at < len(body) {
+        let name_len = wire.string_len(body, at);
+        let value_at = after_string(body, at);
+        if name_len < 0 || after_string(body, value_at) < 0 {
+            good = false;
+        } else {
+            if strict && last >= 0 && !before(body[last..last + last_len], body[at + 4..at + 4 + name_len]) {
+                good = false;
+            }
+            last = at + 4;
+            last_len = name_len;
+            at = after_string(body, value_at);
+        }
+    }
+    return good && at == len(body);
+}
+
+// Does `x` come strictly before `y`, byte by byte, a shorter name first when one begins the other?
+fn before[&x, &y](x: &x [byte], y: &y [byte]) -> [] bool {
+    var i = 0;
+    var answer = 0;
+    while answer == 0 && i < len(x) && i < len(y) {
+        if int_of(x[i]) < int_of(y[i]) {
+            answer = 1;
+        } else if int_of(x[i]) > int_of(y[i]) {
+            answer = 2;
+        }
+        i = i + 1;
+    }
+    if answer == 0 {
+        return len(x) < len(y);
+    }
+    return answer == 1;
+}
+
+// Is the string at `at` an Ed25519 blob: `ssh-ed25519`, then a string of `n` bytes (32 a key, 64 a signature)?
+fn ed25519_blob[&b](b: &b [byte], at: int, n: int) -> [] bool {
+    if wire.string_len(b, at) != 19 + n {
+        return false;
+    }
+    return wire.string_len(b, at + 4) == 11 && wire.equal(b[at + 8..at + 19], "ssh-ed25519") && wire.string_len(b, at + 19) == n;
+}
+
+// The certificate `blob`, read into `f` (at least `facts()` integers): 0, or why it is not one. Only its shape is
+// judged here; `check` judges the rest.
+pub fn read[&b, &f](blob: &b [byte], f: &!f [int]) -> [] int {
+    if len(f) < facts() {
+        return malformed();
+    }
+    let type_len = wire.string_len(blob, 0);
+    if type_len < 0 {
+        return malformed();
+    }
+    if !wire.equal(blob[4..4 + type_len], type_name()) {
+        return wrong_type();
+    }
+    var at = 4 + type_len;
+    let nonce_len = wire.string_len(blob, at);
+    if nonce_len < 0 {
+        return malformed();
+    }
+    f[f_nonce()] = at + 4;
+    f[f_nonce_len()] = nonce_len;
+    at = at + 4 + nonce_len;
+    let key_len = wire.string_len(blob, at);
+    if key_len < 0 {
+        return malformed();
+    }
+    if key_len != 32 {
+        return bad_key();
+    }
+    f[f_key()] = at + 4;
+    at = at + 36;
+    if !wire.has_u32(blob, at + 8) {
+        return malformed();
+    }
+    f[f_serial_hi()] = wire.u32_at(blob, at);
+    f[f_serial_lo()] = wire.u32_at(blob, at + 4);
+    let kind = wire.u32_at(blob, at + 8);
+    if kind != user() && kind != host() {
+        return bad_kind();
+    }
+    f[f_kind()] = kind;
+    at = at + 12;
+    let id_len = wire.string_len(blob, at);
+    if id_len < 0 {
+        return malformed();
+    }
+    f[f_key_id()] = at + 4;
+    f[f_key_id_len()] = id_len;
+    at = at + 4 + id_len;
+    let principals_len = wire.string_len(blob, at);
+    if principals_len < 0 || !names_well_made(blob[at + 4..at + 4 + principals_len]) {
+        return malformed();
+    }
+    f[f_principals()] = at + 4;
+    f[f_principals_len()] = principals_len;
+    at = at + 4 + principals_len;
+    if !wire.has_u32(blob, at + 12) {
+        return malformed();
+    }
+    f[f_after_hi()] = wire.u32_at(blob, at);
+    f[f_after_lo()] = wire.u32_at(blob, at + 4);
+    f[f_before_hi()] = wire.u32_at(blob, at + 8);
+    f[f_before_lo()] = wire.u32_at(blob, at + 12);
+    at = at + 16;
+    let critical_len = wire.string_len(blob, at);
+    if critical_len < 0 || !options_well_made(blob[at + 4..at + 4 + critical_len], false) {
+        return malformed();
+    }
+    f[f_critical()] = at + 4;
+    f[f_critical_len()] = critical_len;
+    at = at + 4 + critical_len;
+    let extensions_len = wire.string_len(blob, at);
+    if extensions_len < 0 || !options_well_made(blob[at + 4..at + 4 + extensions_len], false) {
+        return malformed();
+    }
+    f[f_extensions()] = at + 4;
+    f[f_extensions_len()] = extensions_len;
+    at = at + 4 + extensions_len;
+    at = after_string(blob, at);
+    if at < 0 || wire.string_len(blob, at) < 0 {
+        return malformed();
+    }
+    if !ed25519_blob(blob, at, 32) {
+        return bad_ca();
+    }
+    f[f_ca()] = at + 23;
+    at = at + 55;
+    f[f_signed()] = at;
+    if wire.string_len(blob, at) < 0 {
+        return malformed();
+    }
+    if !ed25519_blob(blob, at, 64) {
+        return bad_ca();
+    }
+    f[f_signature()] = at + 23;
+    if at + 87 != len(blob) {
+        return malformed();
+    }
+    return 0;
+}
+
+// Is `name` one of the certificate's principals? An empty list names nobody (docs/certificates.md, section 2).
+pub fn names[&b, &f, &n](blob: &b [byte], f: &f [int], name: &n [byte]) -> [] bool {
+    let body = blob[f[f_principals()]..f[f_principals()] + f[f_principals_len()]];
+    var at = 0;
+    var found = false;
+    while !found && at < len(body) {
+        let n = wire.string_len(body, at);
+        if n < 0 {
+            at = len(body);
+        } else {
+            found = wire.equal(body[at + 4..at + 4 + n], name);
+            at = at + 4 + n;
+        }
+    }
+    return found;
+}
+
+// Where the value of option `name` is (the bytes of its value string, without the string around them): `at[0]`
+// and `at[1]` its start and length, and true; false if the certificate has no such option. `critical` says which list.
+pub fn option[&b, &f, &n, &a](blob: &b [byte], f: &f [int], critical: bool, name: &n [byte], at: &!a [int]) -> [] bool {
+    var from = f[f_extensions()];
+    var size = f[f_extensions_len()];
+    if critical {
+        from = f[f_critical()];
+        size = f[f_critical_len()];
+    }
+    let body = blob[from..from + size];
+    var i = 0;
+    var found = false;
+    while !found && i < len(body) {
+        let n = wire.string_len(body, i);
+        let v = wire.string_len(body, i + 4 + n);
+        if n < 0 || v < 0 {
+            i = len(body);
+        } else {
+            if wire.equal(body[i + 4..i + 4 + n], name) {
+                found = true;
+                at[0] = from + i + 8 + n;
+                at[1] = v;
+            }
+            i = i + 8 + n + v;
+        }
+    }
+    return found;
+}
+
+// Is every critical option one this package knows?
+fn critical_known[&b, &f](blob: &b [byte], f: &f [int]) -> [] bool {
+    let body = blob[f[f_critical()]..f[f_critical()] + f[f_critical_len()]];
+    var i = 0;
+    var known = true;
+    while known && i < len(body) {
+        let n = wire.string_len(body, i);
+        let v = wire.string_len(body, i + 4 + n);
+        if n < 0 || v < 0 {
+            known = false;
+        } else {
+            let name = body[i + 4..i + 4 + n];
+            known = wire.equal(name, "force-command") || wire.equal(name, "source-address");
+            i = i + 8 + n + v;
+        }
+    }
+    return known;
+}
+
+// Is the 64-bit number `hi`:`lo` above `now` (0 or more)?
+fn above(hi: int, lo: int, now: int) -> [] bool {
+    let now_hi = now >> 32;
+    let now_lo = now & 4294967295;
+    return hi > now_hi || hi == now_hi && lo > now_lo;
+}
+
+// The certificate `blob` judged for one use: a certificate of `kind` (user() or host()) signed by the CA whose
+// public key is `ca[0..32]`, naming `principal`, at `now` (seconds since 1970). 0 if it is good for it; otherwise
+// why not. `f` is filled as `read` fills it.
+pub fn check[&b, &f, &c, &p](blob: &b [byte], f: &!f [int], ca: &c [byte], kind: int, principal: &p [byte], now: int) -> [] int {
+    let shape = read(blob, f);
+    if shape != 0 {
+        return shape;
+    }
+    if f[f_kind()] != kind {
+        return wrong_kind();
+    }
+    if len(ca) < 32 || !wire.equal(blob[f[f_ca()]..f[f_ca()] + 32], ca[0..32]) {
+        return other_ca();
+    }
+    if ed25519.verify(ca[0..32], blob[0..f[f_signed()]], blob[f[f_signature()]..f[f_signature()] + 64]) != 1 {
+        return bad_signature();
+    }
+    if !names(blob, f, principal) {
+        return not_named();
+    }
+    if now < 0 || above(f[f_after_hi()], f[f_after_lo()], now) {
+        return not_yet();
+    }
+    if !above(f[f_before_hi()], f[f_before_lo()], now) {
+        return expired();
+    }
+    if !critical_known(blob, f) {
+        return unknown_critical();
+    }
+    return 0;
+}
+
+// ---- Making ----
+
+// `name` added to a list of principals being built in `body` at `at`: where the list now ends, or -1 without room.
+pub fn put_name[&o, &n](body: &!o [byte], at: int, name: &n [byte]) -> [] int {
+    if at < 0 || at + 4 + len(name) > len(body) {
+        return -1;
+    }
+    return wire.put_string(body, at, name);
+}
+
+// An option added to a list being built in `body` at `at`: its name, then its value as a string inside the value's
+// string (an extension's, and a flag's, value is empty: the empty string alone). Where the list ends, or -1.
+pub fn put_option[&o, &n, &v](body: &!o [byte], at: int, name: &n [byte], value: &v [byte]) -> [] int {
+    var wrapped = 0;
+    if len(value) > 0 {
+        wrapped = 4 + len(value);
+    }
+    if at < 0 || at + 8 + len(name) + wrapped > len(body) {
+        return -1;
+    }
+    var end = wire.put_string(body, at, name);
+    end = wire.put_u32(body, end, wrapped);
+    if wrapped > 0 {
+        end = wire.put_string(body, end, value);
+    }
+    return end;
+}
+
+fn half(v: int) -> [] bool {
+    return v >= 0 && v <= 4294967295;
+}
+
+// The Ed25519 key blob of `key[0..32]` at `at`, as a string: where it ends.
+fn put_key_blob[&o, &k](out: &!o [byte], at: int, key: &k [byte]) -> [] int {
+    var end = wire.put_u32(out, at, 51);
+    end = wire.put_string(out, end, "ssh-ed25519");
+    return wire.put_string(out, end, key[0..32]);
+}
+
+// A certificate of `key[0..32]` signed by the CA whose seed is `ca_seed[0..32]` and public key `ca_public[0..32]`,
+// into `out`: its length, or why not. `numbers` is seven halves and a kind: serial (hi, lo), kind, valid after (hi,
+// lo), valid before (hi, lo). `principals`, `critical` and `extensions` are lists `put_name` and `put_option` built;
+// options in lexical order of their names, none twice. The reserved field is empty, as `ssh-keygen` writes it.
+pub fn make[&o, &n, &k, &u, &i, &p, &c, &e, &s, &q](out: &!o [byte], nonce: &n [byte], key: &k [byte], numbers: &u [int], key_id: &i [byte], principals: &p [byte], critical: &c [byte], extensions: &e [byte], ca_seed: &s [byte], ca_public: &q [byte]) -> [] int {
+    if len(key) != 32 || len(ca_seed) != 32 || len(ca_public) != 32 {
+        return bad_key();
+    }
+    if len(numbers) != 7 {
+        return bad_number();
+    }
+    var i = 0;
+    var halves = true;
+    while i < 7 {
+        halves = halves && half(numbers[i]);
+        i = i + 1;
+    }
+    if !halves {
+        return bad_number();
+    }
+    if numbers[2] != user() && numbers[2] != host() {
+        return bad_kind();
+    }
+    if !names_well_made(principals) || !options_well_made(critical, false) || !options_well_made(extensions, false) {
+        return malformed();
+    }
+    if !options_well_made(critical, true) || !options_well_made(extensions, true) {
+        return out_of_order();
+    }
+    let size = 4 + len(type_name()) + 4 + len(nonce) + 36 + 12 + 4 + len(key_id) + 4 + len(principals) + 16 + 4 + len(critical) + 4 + len(extensions) + 4 + 55 + 87;
+    if size > len(out) {
+        return no_room();
+    }
+    var at = wire.put_string(out, 0, type_name());
+    at = wire.put_string(out, at, nonce);
+    at = wire.put_string(out, at, key);
+    at = wire.put_u32(out, at, numbers[0]);
+    at = wire.put_u32(out, at, numbers[1]);
+    at = wire.put_u32(out, at, numbers[2]);
+    at = wire.put_string(out, at, key_id);
+    at = wire.put_string(out, at, principals);
+    at = wire.put_u32(out, at, numbers[3]);
+    at = wire.put_u32(out, at, numbers[4]);
+    at = wire.put_u32(out, at, numbers[5]);
+    at = wire.put_u32(out, at, numbers[6]);
+    at = wire.put_string(out, at, critical);
+    at = wire.put_string(out, at, extensions);
+    at = wire.put_u32(out, at, 0);
+    at = put_key_blob(out, at, ca_public);
+    let signed = at;
+    region r {
+        let sig = alloc_slice[r](64, byte_of(0));
+        ed25519.sign_with_public(ca_seed, ca_public, out[0..signed], sig);
+        at = wire.put_u32(out, at, 83);
+        at = wire.put_string(out, at, "ssh-ed25519");
+        at = wire.put_string(out, at, sig);
+    }
+    return at;
+}

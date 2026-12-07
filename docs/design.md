@@ -188,6 +188,7 @@ anything is indexed, and `scripts/hostile.py` (section 9) is the check.
 | `src/auth.cho` | `ssh_auth` | the service request and `publickey` |
 | `src/channel.cho` | `ssh_channel` | the one session channel |
 | `src/server.cho` | `ssh_server` | `start`, `feed`, the questions, and what the host calls |
+| `src/cert.cho` | `ssh_cert` | OpenSSH's Ed25519 certificates read, checked and made (`docs/certificates.md`) |
 | `examples/sshd/` | | a host for Linux and macOS: `sshd.cho` (the socket and the loop), `shell.cho` (a shell with no capability), `keys.cho` (OpenSSH's key lines) |
 | `tests/probes/bare.cho` | | a host shaped like a kernel's; `board.c` beside it stands for the drivers when the object is run |
 | `tests/probes/bare_client.cho` | | the client in such a host (`docs/client.md`, slice 5); `board_client.c` beside it |
