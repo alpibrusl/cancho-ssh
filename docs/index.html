@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cancho-ssh: SSH that owns nothing</title>
+<meta name="description" content="An SSH server and client in cancho that own no socket, clock, file or heap. Post-quantum hybrid key exchange, judged against OpenSSH, Dropbear, asyncssh and paramiko. The only way into cancho-os. Unreviewed research.">
+<meta property="og:title" content="cancho-ssh: SSH that owns nothing">
+<meta property="og:description" content="Bytes in, bytes out: an SSH server and client that run on Linux and with no system under them. Unreviewed research.">
+<meta property="og:type" content="website">
+<meta name="color-scheme" content="light dark">
+<style>
+:root {
+  --bg: #fbfcfd; --fg: #14181a; --muted: #55606a; --line: #dfe5e7; --surface: #ffffff; --soft: #eff4f4;
+  --accent: #1f5fa6; --accent-fg: #ffffff; --good: #0f7b5f; --warn: #92400e; --warn-bg: #fdf6e7; --warn-line: #e0b765; --bad: #b42d27;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0b0f14; --fg: #e7ebec; --muted: #9aa8ae; --line: #212a2d; --surface: #131a1c; --soft: #172022;
+    --accent: #7fb2ff; --accent-fg: #07162c; --good: #4fd1a5; --warn: #f3c77a; --warn-bg: #1d1a12; --warn-line: #8a6a2a; --bad: #ff7b73; }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; scroll-padding-top: 4rem; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 1rem/1.6 var(--font); }
+a { color: var(--accent); text-underline-offset: .15em; }
+.wrap { width: 100%; max-width: 68rem; margin: 0 auto; padding: 0 16px; }
+.skip { position: absolute; left: 16px; top: -4rem; background: var(--accent); color: var(--accent-fg); padding: .5rem .8rem; border-radius: 6px; z-index: 9; }
+.skip:focus { top: 8px; }
+a:focus-visible, .btn:focus-visible, pre:focus-visible, summary:focus-visible, .fitwrap:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+
+header.top { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+header.top .wrap { display: flex; align-items: center; gap: 1.5rem; height: 3.4rem; }
+.brand { display: inline-flex; align-items: center; gap: .5rem; font: 700 1rem var(--mono); color: var(--fg); text-decoration: none; letter-spacing: -.01em; white-space: nowrap; }
+nav { display: flex; gap: 1.2rem; margin-left: auto; }
+nav a { color: var(--muted); text-decoration: none; font-size: .93rem; white-space: nowrap; }
+nav a:hover { color: var(--fg); }
+@media (max-width: 40rem) { nav a.opt { display: none; } nav { gap: .9rem; } }
+
+h1 { font-size: clamp(2.1rem, 6vw, 3.8rem); line-height: 1.06; letter-spacing: -.035em; margin: 0 0 1rem; font-weight: 750; overflow-wrap: break-word; }
+h2 { font-size: clamp(1.5rem, 3.4vw, 2.1rem); line-height: 1.15; letter-spacing: -.025em; margin: 0 0 .5rem; font-weight: 700; }
+h3 { font-size: 1.05rem; margin: 0 0 .25rem; }
+p { margin: 0 0 1rem; }
+section { padding: 4.5rem 0 0; }
+.lead { font-size: 1.2rem; color: var(--muted); max-width: 34rem; }
+.sub { color: var(--muted); max-width: 40rem; }
+code { font-family: var(--mono); font-size: .9em; background: var(--soft); padding: .1em .35em; border-radius: 5px; overflow-wrap: anywhere; }
+
+.hero { padding: 3.5rem 0 0; display: grid; gap: 2.2rem; align-items: center; }
+.hero > *, .two > *, .cols > * { min-width: 0; }
+@media (min-width: 58rem) { .hero { grid-template-columns: 1fr 1.1fr; } }
+.badge { display: inline-flex; gap: .5rem; align-items: center; font-size: .82rem; color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn-line); padding: .22rem .7rem; border-radius: 999px; margin-bottom: 1.2rem; text-decoration: none; }
+.badge i { width: .5rem; height: .5rem; border-radius: 50%; background: var(--warn-line); display: inline-block; flex: none; }
+.cta { display: flex; flex-wrap: wrap; gap: .7rem; margin-top: 1.6rem; }
+.btn { display: inline-block; padding: .65rem 1.15rem; border-radius: 8px; font-weight: 600; text-decoration: none; border: 1px solid var(--accent); }
+.btn.primary { background: var(--accent); color: var(--accent-fg); }
+.btn.ghost { color: var(--accent); }
+.btn.ghost:hover { background: var(--soft); }
+
+.term { background: #0d1117; color: #d6dde8; border: 1px solid #262c36; border-radius: 12px; font: .82rem/1.6 var(--mono); padding: 1rem 1.1rem 1.1rem; box-shadow: 0 18px 50px -24px rgba(10, 40, 40, .55); overflow-x: auto; }
+.term .bar { display: flex; gap: .35rem; margin-bottom: .8rem; }
+.term .bar i { width: .65rem; height: .65rem; border-radius: 50%; background: #2d3440; display: block; }
+.term .c { color: #8b95a5; } .term .r { color: #ff9a92; }
+.term pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vid { max-width: 46rem; margin: 1.2rem auto 0; }
+.vid video { width: 100%; height: auto; display: block; border-radius: 12px; border: 1px solid var(--line); background: #0d1117; }
+.vid .caption { margin-top: .6rem; color: var(--muted); font-size: .88rem; }
+
+.three { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); margin-top: 3rem; }
+.three div { border-top: 3px solid var(--accent); padding-top: .8rem; }
+.three p { color: var(--muted); margin: 0; font-size: .96rem; }
+
+.figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 1.2rem; min-width: 0; }
+.figure.wide { margin-top: 2rem; }
+.figure svg { display: block; width: 100%; height: auto; }
+.figure h3 { margin-bottom: .6rem; }
+.figure figcaption { color: var(--muted); font-size: .88rem; margin-top: .8rem; }
+.two { display: grid; gap: 1rem; grid-template-columns: 1fr; margin-top: 2rem; }
+@media (min-width: 52rem) { .two { grid-template-columns: 1fr 1fr; } }
+svg .t { fill: var(--fg); font: 600 13px var(--font); } svg .s { fill: var(--muted); font: 12px var(--font); }
+svg .box { fill: var(--surface); stroke: var(--line); stroke-width: 1.4; } svg .hot { fill: var(--soft); stroke: var(--accent); stroke-width: 2; }
+svg .ar { stroke: var(--muted); stroke-width: 1.5; fill: none; }
+
+.grid { display: grid; gap: 1px; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); background: var(--line); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; margin-top: 2rem; }
+.grid div { background: var(--surface); padding: 1.1rem 1.2rem; }
+.grid p { color: var(--muted); font-size: .93rem; margin: 0; }
+
+.stats { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); margin: 2rem 0 0; }
+.stats div { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.1rem; }
+.stats b { display: block; font: 700 1.9rem/1.1 var(--font); letter-spacing: -.03em; }
+.stats span { color: var(--muted); font-size: .88rem; }
+.note { color: var(--muted); font-size: .88rem; margin-top: .9rem; }
+
+pre.code { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; padding: 1rem 1.1rem; font: .84rem/1.6 var(--mono); overflow-x: auto; margin: 1.4rem 0 0; }
+.figure pre.code { margin-top: .4rem; }
+pre.code .c { color: var(--muted); } pre.code .r { color: var(--bad); }
+.status { margin-top: 4.5rem; background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 14px; padding: 1.3rem 1.5rem; }
+.status h2 { font-size: 1.2rem; letter-spacing: -.01em; }
+.status ul { margin: .4rem 0 0; padding-left: 1.2rem; color: var(--muted); }
+footer { margin-top: 4rem; border-top: 1px solid var(--line); padding: 1.6rem 0 2.6rem; color: var(--muted); font-size: .9rem; }
+footer .wrap { display: flex; flex-wrap: wrap; gap: .5rem 1.6rem; }
+.fitwrap { overflow-x: auto; margin-top: 1.4rem; }
+table.fit { width: 100%; border-collapse: collapse; font-size: .93rem; }
+table.fit th, table.fit td { text-align: left; padding: .7rem .8rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.fit thead th { color: var(--muted); font-weight: 600; font-size: .85rem; }
+table.fit tbody th { font-weight: 650; }
+table.fit td { color: var(--muted); }
+table.fit.auth tbody th { white-space: nowrap; }
+table.fit .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+table.fit.wide { min-width: 38rem; } table.fit.bench { min-width: 44rem; }
+table.fit tr.us { background: var(--soft); } table.fit tr.us td, table.fit tr.us th { color: var(--fg); }
+table.fit td.lose { color: var(--bad); font-weight: 600; } table.fit td.win { color: var(--good); font-weight: 600; }
+.cols { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); margin-top: 1.4rem; }
+.cols > div { border: 1px solid var(--line); border-radius: 14px; padding: 1.1rem 1.3rem; background: var(--surface); }
+.cols ul { margin: .4rem 0 0; padding-left: 1.1rem; color: var(--muted); } .cols li { margin: .25rem 0; }
+.cols .no h3 { color: var(--muted); }
+details.rules { margin-top: 1.4rem; } details.rules summary { cursor: pointer; font-weight: 600; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+h3.task { margin: 0 0 .15rem; font-size: 1.1rem; }
+.task + p { color: var(--muted); margin: 0 0 .2rem; max-width: 42rem; }
+.tasks { display: grid; gap: 1.6rem; margin-top: 2rem; grid-template-columns: minmax(0, 1fr); }
+.tasks > * { min-width: 0; }
+.tasks pre.code { margin-top: .6rem; }
+ul.plain { color: var(--muted); padding-left: 1.2rem; } ul.plain li { margin: .35rem 0; }
+.fn { color: var(--muted); font-size: .85rem; margin-top: .8rem; }
+svg .tt { fill: var(--fg); font: 600 13px var(--font); } svg .ss { fill: var(--muted); font: 11.5px var(--font); }
+svg .bad { fill: var(--surface); stroke: var(--bad); stroke-width: 1.6; } svg .arb { stroke: var(--bad); stroke-width: 1.5; fill: none; }
+.diagram { max-width: 26rem; margin: 1.6rem auto 0; }
+ul.why { list-style: none; padding: 0; margin: 1.4rem 0 0; display: grid; gap: .8rem; }
+ul.why li { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: .8rem 1.1rem; }
+ul.why b { display: block; }
+ul.why span { color: var(--muted); font-size: .95rem; }
+.big { font-size: 1.25rem; font-weight: 650; letter-spacing: -.01em; margin: 1.2rem 0 0; }
+.brand { display: inline-flex; align-items: center; gap: .5rem; }
+.brand .mark { border-radius: 6px; background: #fff; }
+.brand .mark { border-radius: 6px; background: #fff; }
+.hero .logo { width: 100%; max-width: 15rem; height: auto; justify-self: center; border-radius: 16px; background: #fff; }
+</style>
+</head>
+<body id="top">
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+  <a class="brand" href="#top">cancho-ssh</a>
+  <nav aria-label="Sections"><a href="#shape">Shape</a><a class="opt" href="#speaks">Protocol</a><a class="opt" href="#judged">Judged</a><a class="opt" href="#where">Where</a><a class="opt" href="#openssh">vs OpenSSH</a><a href="#status">Status</a><a href="https://github.com/alpibrusl/cancho-ssh">GitHub</a></nav>
+</div></header>
+<main id="main"><div class="wrap">
+
+<section class="hero" style="padding-top:3.5rem">
+  <div>
+    <p class="badge"><i></i>Research &middot; unreviewed &middot; for a network you trust</p>
+    <h1>SSH that owns nothing: bytes in, bytes out.</h1>
+    <p class="lead">A server and a client written in cancho. No socket, no clock, no file, no heap: the host hands it the bytes that arrived and sends the bytes it gives back.</p>
+    <p class="sub">That is why the same files serve a login on Linux and are the only way into <a href="https://alpibrusl.github.io/cancho-os/">cancho-os</a>, a kernel with nothing under it, on a real Raspberry Pi 4. The key exchange is post-quantum hybrid by default.</p>
+    <div class="cta"><a class="btn primary" href="#shape">How it is used</a><a class="btn ghost" href="#judged">How it is checked</a><a class="btn ghost" href="https://github.com/alpibrusl/cancho-ssh">Source</a></div>
+  </div>
+  <div class="term" role="img" aria-label="Building the example server, starting it, and logging in to it with OpenSSH"><div class="bar"><i></i><i></i><i></i></div>
+<pre>$ cancho build                      <span class="c"># builds examples/sshd into build/sshd</span>
+$ head -c 32 /dev/urandom &gt; host_key
+$ build/sshd 2222 host_key ~/.ssh/authorized_keys
+host key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA+yWAXV...
+authorized keys 1
+listening 127.0.0.1 port 2222
+
+$ ssh -p 2222 you@127.0.0.1
+cancho-ssh demonstration shell; `help` lists the commands
+cancho&gt; whoami
+you</pre></div>
+</section>
+
+<div class="stats">
+  <div><b>4</b><span>other implementations it interoperates with, as server and as client: OpenSSH, Dropbear, asyncssh, paramiko</span></div>
+  <div><b>44</b><span>hostile checks, from a client written from the RFCs and not from this code</span></div>
+  <div><b>68 / 68</b><span>mutants caught: each check taken out of the package, and a test fails</span></div>
+  <div><b>0</b><span>sockets, files, clocks or heap it owns; the host lends two slices of state</span></div>
+</div>
+
+<section id="shape">
+  <h2>The shape: the host keeps every decision</h2>
+  <p class="sub">The protocol is a state machine over two slices the host allocates and sizes. Who may log in, what a session runs and where bytes travel are the host's. So the same code fits a Linux process, a test probe with four foreign functions, and a kernel.</p>
+<pre class="code" tabindex="0">import ssh_server as ssh;
+
+ssh.start(ints, bytes, host_seed, host_public, entropy);       <span class="c">// once a connection</span>
+<span class="c">// then, in a loop:</span>
+ssh.sent(ints, bytes, send(ssh.pending(ints, bytes)));         <span class="c">// what goes to the client</span>
+ssh.feed(ints, bytes, received);                               <span class="c">// what came from it</span>
+<span class="c">// ssh.wants(ints) says what the host must do next:</span>
+<span class="c">//   want_auth     may this key log in as this user?   ssh.auth_decide(ints, bytes, accept)</span>
+<span class="c">//   want_data     the client typed something          ssh.received(ints, bytes), ssh.consume(ints, bytes, n)</span>
+<span class="c">//   want_nothing  the connection is over              ssh.failure(ints), ssh.refusal_tag(code)</span></pre>
+  <div class="grid">
+    <div><h3>Two rules of the loop</h3><p>Read the network only when nothing else moved; keep what <code>feed</code> did not take. A host that keeps them cannot lose bytes or spin.</p></div>
+    <div><h3>Every refusal has a tag</h3><p><code>ssh-bad-mac</code>, <code>ssh-auth-tries</code>, <code>ssh-host-key-refused</code>&hellip; A client that shares no algorithm is refused and told why.</p></div>
+    <div><h3>Bounded state</h3><p>The host sizes the state. With 16 KiB packets the buffers fit a 64 KiB region chunk, as a kernel's do; the package allocates nothing of its own.</p></div>
+    <div><h3>A client too</h3><p>The same shape the other way: the host is asked to judge the server's key, and is given the command's output, errors and exit status.</p></div>
+  </div>
+</section>
+
+<section id="speaks">
+  <h2>What it speaks</h2>
+  <p class="sub">One algorithm of each kind, a second cipher and a second key exchange, all from cancho's standard library. With OpenSSH's strict key exchange (the Terrapin countermeasure).</p>
+  <div class="fitwrap" tabindex="0"><table class="fit auth">
+    <tbody>
+      <tr><th>Key exchange</th><td><code>mlkem768x25519-sha256</code> (ML-KEM-768 with X25519, what OpenSSH 10 prefers), <code>curve25519-sha256</code></td></tr>
+      <tr><th>Host and user keys</th><td><code>ssh-ed25519</code></td></tr>
+      <tr><th>Ciphers</th><td><code>chacha20-poly1305@openssh.com</code>, <code>aes256-gcm@openssh.com</code></td></tr>
+      <tr><th>Authentication</th><td><code>publickey</code>, Ed25519 keys only</td></tr>
+      <tr><th>Channels</th><td>one <code>session</code> at a time: a command or a shell, with or without a terminal</td></tr>
+      <tr><th>Re-keying</th><td>the server answers the client's; the client starts its own and answers the server's</td></tr>
+      <tr><th>Not offered</th><td>passwords, forwarding, SFTP, a second channel, a banner, <code>ext-info</code></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section id="judged">
+  <h2>How it is checked</h2>
+  <p class="sub">Against implementations it shares no code with, against a client built to lie, and against itself with a check removed. <code>scripts/gate.sh</code> runs all of it.</p>
+  <div class="cols">
+    <div><h3>Interoperation</h3><ul>
+      <li>OpenSSH 9.6 and 10.2, Dropbear, asyncssh and paramiko log in to the server; the client logs in to their servers</li>
+      <li>6,000 lines arrive intact across 13 re-keys, under each cipher</li>
+      <li>The hybrid against a second ML-KEM (OpenSSL's, through asyncssh), and OpenSSH 10 choosing it by itself</li>
+    </ul></div>
+    <div><h3>Hostility</h3><ul>
+      <li>44 checks: a changed bit, a replayed packet, a forged or misplaced signature, a stranger's key, a sixth failure, channels before a login</li>
+      <li>A lying server for the client: wrong host key, answers out of order, data mid-exchange</li>
+    </ul></div>
+    <div><h3>Mutants</h3><ul>
+      <li>34 of the server's checks and 34 of the client's, each taken out in turn: every one makes a test fail</li>
+      <li>The first run had a survivor; a check was added for it. That is what the mutants are worth</li>
+    </ul></div>
+  </div>
+</section>
+
+<section id="where">
+  <h2>Where it runs</h2>
+  <div class="cols">
+    <div><h3>Linux</h3><ul><li><code>examples/sshd</code> over cancho's sockets, with a five-command shell: a test host</li><li><code>examples/ssh</code>, the client, with <code>known_hosts</code></li></ul></div>
+    <div><h3>No system at all</h3><ul><li>Built for <code>aarch64-none-elf</code>: the object calls its drivers and nothing of a libc</li><li>Run under qemu as a process, server and client, against the real servers</li></ul></div>
+    <div><h3>cancho-os</h3><ul><li>The kernel's only way in, booted in QEMU on every change</li><li>On one real Raspberry Pi 4: OpenSSH 10 logged in by the hybrid (2026-12-05, one session)</li><li>Logging in from the board: designed, first slice built</li></ul></div>
+  </div>
+</section>
+
+<section id="openssh">
+  <h2>Compared with OpenSSH</h2>
+  <p class="sub">Not a replacement. OpenSSH is a suite with decades of review; this is a small core for places OpenSSH cannot go.</p>
+  <div class="fitwrap" tabindex="0"><table class="fit wide">
+    <thead><tr><th></th><th>cancho-ssh</th><th>OpenSSH</th></tr></thead>
+    <tbody>
+      <tr><th>Size</th><td>about 5,000 lines of protocol</td><td>a whole suite: <code>sshd</code>, <code>ssh</code>, <code>scp</code>, <code>sftp</code>, the agent, key tools</td></tr>
+      <tr><th>Needs</th><td>bytes in and out, 32 random bytes a connection</td><td>a POSIX system</td></tr>
+      <tr><th>Memory safety</th><td>from the language</td><td>from care, privilege separation and a sandbox</td></tr>
+      <tr><th>Post-quantum exchange</th><td>by default</td><td>by default since 10.0</td></tr>
+      <tr><th>Keys</th><td>Ed25519</td><td>Ed25519, ECDSA, RSA, FIDO, certificates</td></tr>
+      <tr><th>Features</th><td>one session</td><td>forwarding, multiplexing, agent, SFTP, jump hosts</td></tr>
+      <tr class="us"><th>Review</th><td class="lose">none but its author</td><td>among the most audited code there is</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="status" id="status" style="padding:1.3rem 1.5rem">
+  <h2>Status</h2>
+  <ul>
+    <li><strong>Research, unreviewed.</strong> Nobody but its author has read it. It should not guard anything yet.</li>
+    <li>Signatures are Ed25519: only the key exchange is post-quantum.</li>
+    <li>Constant time is by construction where it touches secrets, not by measurement.</li>
+    <li>AES-GCM is a software path everywhere, and its speed is not measured.</li>
+    <li>Not run on macOS; on a Raspberry Pi only inside cancho-os, one board.</li>
+    <li>What was decided and measured: <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/design.md"><code>design.md</code></a> (the server), <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/client.md"><code>client.md</code></a> (the client).</li>
+  </ul>
+</section>
+
+</div></main>
+<footer><div class="wrap"><p class="note">Part of the <a href="https://github.com/alpibrusl/cancho">cancho</a> family. Its first user: <a href="https://alpibrusl.github.io/cancho-os/">cancho-os</a>. Licence: <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/LICENSE">EUPL-1.2</a>.</p></div></footer>
+</body>
+</html>

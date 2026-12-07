@@ -22,8 +22,11 @@ you
 **Status: it works against real clients, and nobody but its author has read it.** OpenSSH 9.6, asyncssh 2.24,
 Dropbear 2022.83 and paramiko 5.1 log in and run commands; OpenSSH also gets exit statuses and shells and survives
 re-keying under both ciphers. The object built for the bare target does the same for OpenSSH when run on AArch64
-under qemu, and the client built for it logs in to Dropbear's, asyncssh's and paramiko's servers there (OpenSSH's in CI). It has not been reviewed, has not been run on a Raspberry Pi
-or on macOS (the gate was run on Linux x86-64), and should not guard anything yet. [`docs/design.md`](docs/design.md) says what was decided, what was measured and
+under qemu, and the client built for it logs in to Dropbear's, asyncssh's and paramiko's servers there (OpenSSH's in CI).
+[cancho-os](https://github.com/alpibrusl/cancho-os) runs the server as its only way in: booted in QEMU on every
+change, and on one real Raspberry Pi 4, where OpenSSH 10 logged in by the hybrid (cancho-os 0.0.106, 2026-12-05,
+one board, one session). It has not been reviewed, has not been run on macOS (the gate was run on Linux x86-64),
+and should not guard anything yet. [`docs/design.md`](docs/design.md) says what was decided, what was measured and
 what is not done.
 
 ## What it speaks
@@ -39,9 +42,10 @@ One algorithm of each kind, a second cipher and a second key exchange, all of th
 | channels | one `session` at a time: a shell or a command, with or without a terminal |
 
 with OpenSSH's strict key exchange (the Terrapin countermeasure) and re-keying when the client asks. No passwords,
-no forwarding, no SFTP. A client that shares no algorithm is refused and told why. The client is being built from
-[`docs/client.md`](docs/client.md): it logs in with one Ed25519 key, the hybrid included, runs one command or a shell,
-with a terminal if asked, and re-keys, on the bare target too.
+no forwarding, no SFTP. A client that shares no algorithm is refused and told why. The client,
+[`docs/client.md`](docs/client.md), logs in with one Ed25519 key, the hybrid included, runs one command or a shell,
+with a terminal if asked, and re-keys, on the bare target too; cancho-os's program around it is designed
+([`ssh-client.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md)) and its first slice built.
 
 ## Using it
 

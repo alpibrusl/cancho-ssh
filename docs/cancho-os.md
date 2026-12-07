@@ -1,6 +1,11 @@
 # On cancho-os: where this fits, and what is in the way
 
-> **Status: not in the kernel.** Nothing here has been run on cancho-os. This document was first written
+> **Status: in the kernel** since cancho-os's `docs/ssh.md` (2026-11-26): SSH is its only way in, booted in QEMU on
+> every change and run on one real Pi 4. *(Corrected: this said "not in the kernel" and nothing run there. The
+> document below is kept as it was written, before; section 3's five obstacles were each answered by the kernel, as
+> the note there says.)*
+>
+> As first written: nothing here had been run on cancho-os. This document was first written
 > without the kernel's sources and said so; it is now written from them, at
 > [`1c82b62`](https://github.com/alpibrusl/cancho-os/commit/1c82b626474d0f0b108b29f0fbddce682681f387) of
 > cancho-os (`main`), and every statement about the kernel is marked **[read]** (from that source) or is a
@@ -66,6 +71,10 @@ connection as it has room. With SSH between, the same function becomes the loop 
   line with port 22 lets OpenSSH's client log in to the kernel in QEMU, in the kernel's own CI.
 
 ## 3. What is in the way
+
+*(Since answered by cancho-os, per its own documents: the Pi 4's generator is driven, and SSH still refuses to start
+without one (`docs/random.md`); the host key is drawn once and kept in `HOSTKEY.BIN` on the card; who may log in is the
+image's table and `KEYS.TXT`. Kept below as the list was written.)*
 
 1. **The Pi 4 has no random numbers.** `docs/random.md`: the RNG200 at `0xfe104000` is not driven, QEMU's Pi 4
    does not have it, and the kernel "falls back to the counter" **[read]**. A counter is fine for nothing here:

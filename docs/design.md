@@ -338,8 +338,9 @@ unchanged.
 ## 10. What this does not do
 
 - **A client of one session.** [`client.md`](client.md) is its design; it logs in with one Ed25519 key and runs one
-  command or a shell, with a terminal if asked, and re-keys (slices 3 and 4). It is not yet built for the bare target
-  (slice 5), and has no terminal of its own in raw mode (cancho has no call for one).
+  command or a shell, with a terminal if asked, and re-keys (slices 3 and 4), and is built for the bare target and run
+  there under qemu (slice 5). It has no terminal of its own in raw mode (cancho has no call for one). *(Corrected:
+  this said slice 5 was not built; it was merged on 2026-12-07.)*
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.
@@ -347,8 +348,10 @@ unchanged.
   user; ML-DSA is not in cancho, nor in OpenSSH's protocol yet.
 - **No server-initiated re-key**, no passwords, no second channel, no SFTP, no forwarding, no banner, no extension
   negotiation (`ext-info`) (section 3).
-- **Not reviewed.** Nobody but its author has read this code, and it has not been run on a Raspberry Pi: the bare
-  object is run under qemu as a process, not booted, because the network of cancho-os is not there yet.
+- **Not reviewed.** Nobody but its author has read this code. *(Corrected: this also said it had not been run on a
+  Raspberry Pi because cancho-os had no network. cancho-os has run it as its SSH server on one real Pi 4 since
+  2026-11-26, and OpenSSH 10 logged in there by the hybrid on 2026-12-05 (cancho-os 0.0.106; its `docs/ssh.md`):
+  one board, one session. A re-key on the board, and its time there, are not seen.)*
 - **Not run on macOS.** Nothing here is specific to Linux (`examples/sshd` uses cancho's own sockets, poller and
   clock, and `/dev/urandom`), and cancho builds for Apple silicon, but the gate was run on Linux x86-64 only.
 - **Not constant time by measurement.** The secret-dependent work is in `std.x25519`, `std.ed25519` and
