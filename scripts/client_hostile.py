@@ -29,6 +29,7 @@ failed = []
 # The input of a re-key's case, past the 16 KiB `--rekey` the case gives, and a shell's.
 LINES = b"".join(b"line %06d of the re-key check, padded to be long enough to count\n" % k for k in range(6000))
 REKEY = ["--rekey", "16384", "--input", "LINES"]
+CERT = ["--certificate", "CERT"]
 
 TOO_LARGE_OR_MAC = ("ssh-packet-too-large", "ssh-bad-mac")
 CASES = [
@@ -106,6 +107,17 @@ CASES = [
     ("pty-req refused", {"args": ["--terminal", "xterm"], "lies": {"pty_failure"}}, "offer", "ssh-channel-refused"),
     ("shell refused", {"args": ["--shell"], "lies": {"shell_failure"}}, "offer", "ssh-channel-refused"),
     ("an answer more than was asked for", {"lies": {"answer_twice"}}, "offer", "ssh-unexpected-message"),
+    # Slice 7: a certificate (made by `ssh-keygen -s`, checked by the server's own code), a host that signs (`--signer`),
+    # and `publickey-hostbound-v00@openssh.com` where the server names it in EXT_INFO.
+    ("a certificate, signed by the client", {"ca": True, "args": CERT}, "offer", None),
+    ("a certificate, signed by the host", {"ca": True, "args": CERT + ["--signer"]}, "offer", None),
+    ("a plain key, signed by the host", {"args": ["--signer"]}, "offer", None),
+    ("bound to the host, signed by the host", {"hostbound": True, "args": ["--signer"]}, "offer", None),
+    ("a certificate bound to the host, signed by the host", {"ca": True, "hostbound": True, "args": CERT + ["--signer"]}, "offer", None),
+    ("a certificate bound to the host, signed by the client", {"ca": True, "hostbound": True, "args": CERT}, "offer", None),
+    ("a key with a seed and no certificate: ext-info-c not offered, not bound", {"hostbound": True}, "offer", None),
+    ("EXT_INFO twice after NEWKEYS", {"hostbound": True, "lies": {"ext_info_twice"}, "args": ["--signer"]}, "offer", "ssh-unexpected-message"),
+    ("EXT_INFO after the login", {"hostbound": True, "lies": {"ext_info_late"}, "args": ["--signer"]}, "offer", "ssh-unexpected-message"),
 ]
 
 # What an honest end looks like, for each case that has one: the exit status, what the output ends with, and what must
@@ -131,6 +143,13 @@ ENDS = {
     "a shell": {"log": "shell", "out": b"typed\nran shell\n"},
     "a shell under a terminal": {"log": "pty-req vt100 80x24", "out": b"typed\nran shell\n"},
     "no exit status": {"code": 255, "err": "ssh: the command ended without an exit status\n"},
+    "a certificate, signed by the client": {"log": "a certificate by the authority, board:agent:7 serial 7, for alice", "absent": "bound"},
+    "a certificate, signed by the host": {"log": "a certificate by the authority, board:agent:7 serial 7", "err": "ssh: signed (publickey)\n"},
+    "a plain key, signed by the host": {"log": "ext-info-c offered", "err": "ssh: signed (publickey)\n"},
+    "bound to the host, signed by the host": {"log": "bound to this host", "err": "ssh: signed, bound to the server"},
+    "a certificate bound to the host, signed by the host": {"log": "bound to this host", "err": "ssh: signed, bound to the server"},
+    "a certificate bound to the host, signed by the client": {"log": "bound to this host"},
+    "a key with a seed and no certificate: ext-info-c not offered, not bound": {"absent": "ext-info-c"},
 }
 
 
@@ -154,8 +173,27 @@ def main():
     typed = os.path.join(work, "typed")
     with open(typed, "wb") as f:
         f.write(b"typed\n")
+    # A certificate authority, and a certificate of the user's key by it for `alice`, as a person would make one.
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    import base64
+    with open(user, "rb") as f:
+        user_key = Ed25519PrivateKey.from_private_bytes(f.read())
+    with open(user + ".pub", "wb") as f:
+        f.write(user_key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH))
+    ca_file = os.path.join(work, "ca")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ca_file], check=True)
+    subprocess.run(["ssh-keygen", "-q", "-s", ca_file, "-I", "board:agent:7", "-n", "alice", "-V", "-1m:+1h", "-z", "7",
+                    user + ".pub"], check=True)
+    cert = os.path.join(work, "cert")
+    with open(user + "-cert.pub") as f, open(cert, "wb") as out:
+        out.write(base64.b64decode(f.read().split()[1]))
+    with open(ca_file + ".pub") as f:
+        ca_public = base64.b64decode(f.read().split()[1])[19:51]
     for name, options, pq, tag in CASES:
         options = dict(options)
+        if options.get("ca"):
+            options["ca"] = ca_public
         args = options.pop("args", [])
         lies = set(options.pop("lies", set()))
         stranger = "stranger" in lies
@@ -165,7 +203,7 @@ def main():
         public = server.host_public if not stranger else os.urandom(32)
         with open(known, "w") as f:
             f.write("[127.0.0.1]:%d %s\n" % (server.port, key_line(public)))
-        files = {"LINES": lines, "TYPED": typed}
+        files = {"LINES": lines, "TYPED": typed, "CERT": cert}
         args = [files.get(a, a) for a in args]
         command = [] if "--shell" in args else ["--", "echo hello"]
         r = subprocess.run([binary, "127.0.0.1", str(server.port), known, user, "alice", "--pq", pq] + args + command,
@@ -183,7 +221,7 @@ def main():
             log = " | ".join(server.log)
             check(name, r.returncode == end.get("code", 3) and "exchanged " in err and "signed right by the user's key, as alice" in log
                   and r.stdout.endswith(end.get("out", b"ran echo hello\n")) and "err\n" in err and end.get("err", "") in err
-                  and end.get("log", "") in log and "client closed" in log and "client disconnected, reason 11" in log
+                  and end.get("log", "") in log and end.get("absent", "\0") not in log and "client closed" in log and "client disconnected, reason 11" in log
                   and "refused" not in err, said)
         else:
             tags = tag if isinstance(tag, tuple) else (tag,)

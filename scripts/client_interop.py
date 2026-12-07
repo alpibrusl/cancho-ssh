@@ -232,6 +232,7 @@ def main():
                       code == 0 and out == sent_lines and exchanges(err) >= 2, told(code, out, err, server))
         except servers.Missing as e:
             print("skip %s's re-keys: %s is not installed" % (cls.name, e))
+    certificates(run, told, work, user)
     # A hashed known hosts file is said to be one, not passed over in silence.
     with servers.Asyncssh(work) as server:
         hashed = os.path.join(work, "hashed")
@@ -242,6 +243,66 @@ def main():
               code == 255 and "hashed names" in err and "refused: ssh-host-key-refused" in err, err)
     print("all passed" if not failed else "%d failed" % len(failed))
     return 1 if failed else 0
+
+
+def certificate(work, user, name, principal, validity="-1m:+1h", option=None):
+    """A certificate of the user's key by the authority `work/ca`, made by `ssh-keygen -s`; the path of its blob."""
+    import base64
+    ca = os.path.join(work, "ca")
+    if not os.path.exists(ca):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", ca], check=True)
+    pub = os.path.join(work, name + ".pub")
+    with open(user, "rb") as f:
+        with open(pub, "w") as out:
+            out.write("ssh-ed25519 %s\n" % base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + public_of(f.read())).decode())
+    args = ["ssh-keygen", "-q", "-s", ca, "-I", "board:agent:7", "-n", principal, "-V", validity, "-z", "7"]
+    if option:
+        args += ["-O", option]
+    subprocess.run(args + [pub], check=True)
+    blob = os.path.join(work, name + ".cert")
+    with open(os.path.join(work, name + "-cert.pub")) as f, open(blob, "wb") as out:
+        out.write(base64.b64decode(f.read().split()[1]))
+    with open(ca + ".pub") as f:
+        words = f.read().split()
+    return blob, words[0] + " " + words[1]
+
+
+def certificates(run, told, work, user):
+    """Slice 7 (`docs/client.md` section 11): the login with a certificate, the host signing (`--signer`), bound to the
+    server where it says it can be. OpenSSH's `sshd` trusts the authority by `TrustedUserCAKeys` and judges the
+    certificate's principal, window and `source-address`; asyncssh's by a `cert-authority` line, without hostbound."""
+    import pwd
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    good, ca = certificate(work, user, "good", me)
+    other, _ = certificate(work, user, "other", "someone-else")
+    old, _ = certificate(work, user, "old", me, validity="20200101:20200102")
+    elsewhere, _ = certificate(work, user, "elsewhere", me, option="source-address=10.9.9.9/32")
+    cases = [(servers.Openssh, {"trusted_ca": ca}), (servers.Asyncssh, {"authorized_text": "cert-authority " + ca + "\n"})]
+    for cls, options in cases:
+        try:
+            with cls(work, **options) as server:
+                bound = cls.name == "openssh"
+                code, out, err = run(server, "offer", ["echo", "hello"], extra=["--certificate", good, "--signer"])
+                said = "signed, bound to the server" if bound else "signed (publickey)"
+                check("%s: a certificate, the host signing%s" % (cls.name, ", bound to the server" if bound else ""),
+                      code == 0 and out == b"hello\n" and said in err, told(code, out, err, server))
+                if bound:
+                    log = server.log()
+                    check("openssh: its log names the bound method and the certificate's key ID and serial",
+                          "publickey-hostbound-v00@openssh.com" in log and "ID board:agent:7 (serial 7)" in log, log[-1500:])
+                code, out, err = run(server, "offer", ["echo", "hello"], extra=["--certificate", good])
+                check("%s: a certificate, the client signing" % cls.name, code == 0 and out == b"hello\n", told(code, out, err, server))
+                for blob, why in ((other, "for another principal"), (old, "whose window has passed"), (elsewhere, "for another source address")):
+                    if blob == elsewhere and not bound:
+                        continue
+                    code, out, err = run(server, "offer", ["echo", "hello"], extra=["--certificate", blob, "--signer"])
+                    check("%s: a certificate %s is refused" % (cls.name, why), code == 255 and "refused: ssh-auth-refused" in err,
+                          told(code, out, err, server))
+        except servers.Missing as e:
+            if cls.name == "openssh" and os.environ.get("CLIENT_NEED_SSHD") == "1":
+                check("openssh's sshd is installed (CLIENT_NEED_SSHD=1)", False, str(e))
+            else:
+                print("skip %s's certificates: %s is not installed" % (cls.name, e))
 
 
 def exchanges(err):

@@ -6,7 +6,7 @@ edition 9;
 //
 //     ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE]
 //         [--input FILE] [--packet N] [--shell] [--terminal NAME] [--size COLUMNSxROWS] [--rekey BYTES]
-//         [--] [command ...]
+//         [--certificate FILE] [--signer] [--] [command ...]
 //
 // Slices 3 and 4 (`docs/client.md` section 11): it does the key exchange, asks `<known-hosts-file>` about the
 // server's key, logs in as `<user>` with the key, runs the command (its words joined by spaces, as `ssh` does), or a
@@ -25,6 +25,10 @@ edition 9;
 // `--entropy FILE` takes them from a file instead, for the recorded tests only (`scripts/record.py`): the same entropy
 // twice is the same secrets twice, which is no security at all. `--packet N` sizes the buffers for packets of N bytes
 // (`ssh_client.packet_min()` to `packet_max()`, the default): the recordings use 16384, which a test's region holds.
+//
+// Slice 7: `--certificate FILE` logs in with an OpenSSH certificate of the user's key: FILE is the certificate's blob,
+// the bytes whose base64 is the second word of `ssh-keygen -s`'s `-cert.pub`. `--signer` gives the client no seed and
+// signs for it (`sign`), as a kernel that keeps the key would.
 //
 // Exit status: the command's, 0 to 255; with no command, 0 once logged in; 255 for anything else, as `ssh`: a refusal
 // (its tag on standard error), a server that cannot be reached, a file that cannot be read, a usage error, a command
@@ -147,7 +151,7 @@ fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
 // nothing moved: it never waits to read while it could still write (input the server's window takes, or packets
 // the socket takes), so a server that keeps the input until it has more (a buffered pipe) is not waited on for
 // ever (`docs/client.md` section 11).
-fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool, in_terminal: bool) -> [io_write, err_write, conn_read, conn_write, poll] int {
+fn session[&i, &c, &n, &b, &l, &q, &d, &s, &p](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool, in_terminal: bool, seed: &s [byte], public: &p [byte]) -> [io_write, err_write, conn_read, conn_write, poll] int {
     var going = true;
     var exchanged = false;
     var socket_ended = false;
@@ -252,6 +256,9 @@ fn session[&i, &c, &n, &b, &l, &q, &d](io: &!i Io, conn: &!c Conn, ints: &!n [in
                             }
                             ssh.host_decide(ints, bytes, accept);
                             moved = true;
+                        } else if want == ssh.want_signature() {
+                            sign(io, ints, bytes, seed, public);
+                            moved = true;
                         } else if want == ssh.want_data() {
                             let data = ssh.received(ints, bytes);
                             let stream = ssh.stream(ints);
@@ -351,6 +358,31 @@ fn decimal[&o](n: int, out: &!o [byte]) -> [] int {
     return digits;
 }
 
+// `--signer` (`docs/client.md` section 11, slice 7): the client holds no seed and asks for the login's signature; this
+// is the host that signs, as cancho-os's kernel will. It signs only for the server that signed this session: the
+// server's signature over the session identifier is checked by its host key first (the key the known hosts file
+// let through), and with a bad one it says no.
+fn sign[&i, &n, &b, &s, &p](io: &!i Io, ints: &!n [int], bytes: &!b [byte], seed: &s [byte], public: &p [byte]) -> [err_write] int {
+    if ed25519.verify(ssh.host_key(ints, bytes), ssh.session_id(ints, bytes), ssh.exchange_signature(ints, bytes)) != 1 {
+        io.error_all(io, "ssh: the server did not sign this session: no signature\n");
+        return ssh.sign_refused(ints, bytes);
+    }
+    var ended = 0;
+    region r {
+        let out = alloc_slice[r](ssh.sign_cap(), byte_of(0));
+        let sig = alloc_slice[r](64, byte_of(0));
+        let n = ssh.to_sign(ints, bytes, out);
+        ed25519.sign_with_public(seed, public, out[0..n], sig);
+        if ssh.hostbound(ints) {
+            io.error_all(io, "ssh: signed, bound to the server (publickey-hostbound-v00@openssh.com)\n");
+        } else {
+            io.error_all(io, "ssh: signed (publickey)\n");
+        }
+        ended = ssh.sign_given(ints, bytes, sig);
+    }
+    return ended;
+}
+
 // What the session is, besides its command: `opts` is [shell (0 or 1), columns, rows, the re-key limit (0: the
 // package's)] and `terminal` the terminal's name, empty for none.
 fn begin[&n, &b, &c, &t, &o](ints: &!n [int], bytes: &!b [byte], command: &c [byte], terminal: &t [byte], opts: &o [int]) -> [] int {
@@ -369,7 +401,7 @@ fn begin[&n, &b, &c, &t, &o](ints: &!n [int], bytes: &!b [byte], command: &c [by
     return ended;
 }
 
-fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int, terminal: &t [byte], opts: &o [int]) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write, poll] int {
+fn dial[&i, &n, &h, &a, &s, &p, &k, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], certificate: &k [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int, terminal: &t [byte], opts: &o [int]) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write, poll] int {
     var status = 255;
     match tcp_connect(net, address, port) {
         Dialed::Ok(c) => {
@@ -383,12 +415,17 @@ fn dial[&i, &n, &h, &a, &s, &p, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net: &n 
                         borrow mut conn as &!ch in {
                             conn_nonblocking(ch);
                             let runs = len(command) > 0 || opts[0] == 1;
-                            var ended = ssh.start(contents(iw), contents(bw), seed, public, user, entropy, pq);
+                            // With `--signer` the client is given no seed (opts[4]); the session signs with it.
+                            var given = seed;
+                            if opts[4] == 1 {
+                                given = seed[0..0];
+                            }
+                            var ended = ssh.start_with(contents(iw), contents(bw), given, public, certificate, user, entropy, pq);
                             if ended == 0 {
                                 ended = begin(contents(iw), contents(bw), command, terminal, opts);
                             }
                             if ended == 0 {
-                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, runs, len(terminal) > 0);
+                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, runs, len(terminal) > 0, seed, public);
                             }
                             let exit = ssh.exit_status(contents(iw));
                             let exchanges = ssh.exchanges(contents(iw), contents(bw));
@@ -476,8 +513,9 @@ fn main(world: World) -> [] int {
             var packet = ssh.packet_max();
             var usage = false;
             var terminal_at = 0;
+            var certificate_at = 0;
             region ro {
-                let opts = alloc_slice[ro](4, 0);
+                let opts = alloc_slice[ro](5, 0);
                 opts[1] = 80;
                 opts[2] = 24;
                 var k = 6;
@@ -501,6 +539,12 @@ fn main(world: World) -> [] int {
                     } else if same(arg(g, k), "--input") && k + 1 < arg_count(g) {
                         input_at = k + 1;
                         k = k + 2;
+                    } else if same(arg(g, k), "--certificate") && k + 1 < arg_count(g) {
+                        certificate_at = k + 1;
+                        k = k + 2;
+                    } else if same(arg(g, k), "--signer") {
+                        opts[4] = 1;
+                        k = k + 1;
                     } else if same(arg(g, k), "--shell") {
                         opts[0] = 1;
                         k = k + 1;
@@ -541,7 +585,7 @@ fn main(world: World) -> [] int {
                     c = c + 1;
                 }
                 if arg_count(g) < 6 || usage || number_of(arg(g, 2)) < 0 || len(arg(g, 5)) < 1 || len(arg(g, 5)) > 64 || len(arg(g, 1)) > 15 || command_len > ssh.command_cap() || input_at > 0 && command_len == 0 && opts[0] == 0 || opts[0] == 1 && command_len > 0 {
-                    io.error_all(i, "usage: ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE] [--input FILE] [--packet N] [--shell] [--terminal NAME] [--size COLUMNSxROWS] [--rekey BYTES] [--] [command ...]\n");
+                    io.error_all(i, "usage: ssh <address> <port> <known-hosts-file> <user-key-file> <user> [--pq off|offer|require] [--entropy FILE] [--input FILE] [--packet N] [--shell] [--terminal NAME] [--size COLUMNSxROWS] [--rekey BYTES] [--certificate FILE] [--signer] [--] [command ...]\n");
                     if command_len > ssh.command_cap() {
                         io.error_all(i, "ssh: the command is longer than 256 bytes\n");
                     }
@@ -556,6 +600,8 @@ fn main(world: World) -> [] int {
                         let name = alloc_slice[r](64, byte_of(0));
                         let hashed = alloc_slice[r](1, 0);
                         let command = alloc_slice[r](ssh.command_cap(), byte_of(0));
+                        let certificate = alloc_slice[r](ssh.certificate_cap() + 1, byte_of(0));
+                        var certificate_len = 0;
                         var at = 0;
                         c = k;
                         while c < arg_count(g) {
@@ -579,6 +625,13 @@ fn main(world: World) -> [] int {
                                 }
                                 if fs_read(f, source, entropy) < 32 {
                                     io.error_all(i, "ssh: no entropy\n");
+                                    status = 255;
+                                }
+                            }
+                            if status == 0 && certificate_at > 0 {
+                                certificate_len = fs_read(f, arg(g, certificate_at), certificate);
+                                if certificate_len < 1 || certificate_len > ssh.certificate_cap() {
+                                    io.error_all(i, "ssh: cannot read the certificate file, or it is longer than 1,024 bytes\n");
                                     status = 255;
                                 }
                             }
@@ -617,7 +670,7 @@ fn main(world: World) -> [] int {
                                             if terminal_at > 0 {
                                                 terminal = arg(g, terminal_at);
                                             }
-                                            status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, arg(g, 5), entropy[0..32], pq, list, count, command[0..at], contents(dw)[0..input_len], packet, terminal, opts);
+                                            status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, certificate[0..certificate_len], arg(g, 5), entropy[0..32], pq, list, count, command[0..at], contents(dw)[0..input_len], packet, terminal, opts);
                                         }
                                     }
                                 }
