@@ -190,6 +190,7 @@ anything is indexed, and `scripts/hostile.py` (section 9) is the check.
 | `src/server.cho` | `ssh_server` | `start`, `feed`, the questions, and what the host calls |
 | `examples/sshd/` | | a host for Linux and macOS: `sshd.cho` (the socket and the loop), `shell.cho` (a shell with no capability), `keys.cho` (OpenSSH's key lines) |
 | `tests/probes/bare.cho` | | a host shaped like a kernel's; `board.c` beside it stands for the drivers when the object is run |
+| `tests/probes/bare_client.cho` | | the client in such a host (`docs/client.md`, slice 5); `board_client.c` beside it |
 | `.cancho-vcs/` | | the package as `cancho vcs publish --dir src` writes it, for a dependent to pin |
 
 3,013 lines of cancho in `src/`; no file is over 664.
@@ -202,13 +203,13 @@ anything is indexed, and `scripts/hostile.py` (section 9) is the check.
 |---|---|
 | `fmt` | `cancho fmt --check src examples tests` |
 | `files` | no source file over 2,000 lines |
-| `check` | the package type-checks with the example, and with the bare probe |
-| `bare` | the probe builds for `aarch64-none-elf`; its module calls and does not define exactly its four drivers; the object is an ELF |
+| `check` | the package type-checks with the examples, and with the two bare probes |
+| `bare` | each probe builds for `aarch64-none-elf`; its module calls and does not define exactly its drivers (the server's four, the client's six); the object is an ELF |
 | `store` | the committed `.cancho-vcs` is what publishing `src` writes |
 | `tests` | `cancho test` over the four files of `tests/`, each with the number of tests it must pass (42 in all) |
 | `interop` | `scripts/interop.py`: OpenSSH's client, asyncssh, Dropbear's client and paramiko against `examples/sshd` |
 | `hostile` | `scripts/hostile.py`: 44 checks (43 connections from a client that misbehaves, each refused with the tag expected, and the server still running) |
-| `run` | `scripts/bare_run.py`: the bare object, linked with `board.c`, run under `qemu-aarch64` and logged in to, by OpenSSH and by asyncssh over the hybrid |
+| `run` | `scripts/bare_run.py`: the bare object, linked with `board.c`, run under `qemu-aarch64` and logged in to, by OpenSSH and by asyncssh over the hybrid; and the bare client, linked with `board_client.c`, logging in to the servers that are there (`docs/client.md`, slice 5) |
 
 `.github/workflows/gate.yml` runs all of it on every push and pull request, with the compiler built from cancho's
 seed at the revision `cancho.toml` names. Its first run passed every stage, `run` included, in 7 minutes 36 seconds

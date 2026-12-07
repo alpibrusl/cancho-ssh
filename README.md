@@ -22,7 +22,7 @@ you
 **Status: it works against real clients, and nobody but its author has read it.** OpenSSH 9.6, asyncssh 2.24,
 Dropbear 2022.83 and paramiko 5.1 log in and run commands; OpenSSH also gets exit statuses and shells and survives
 re-keying under both ciphers. The object built for the bare target does the same for OpenSSH when run on AArch64
-under qemu. It has not been reviewed, has not been run on a Raspberry Pi
+under qemu, and the client built for it logs in to Dropbear's, asyncssh's and paramiko's servers there (OpenSSH's in CI). It has not been reviewed, has not been run on a Raspberry Pi
 or on macOS (the gate was run on Linux x86-64), and should not guard anything yet. [`docs/design.md`](docs/design.md) says what was decided, what was measured and
 what is not done.
 
@@ -41,7 +41,7 @@ One algorithm of each kind, a second cipher and a second key exchange, all of th
 with OpenSSH's strict key exchange (the Terrapin countermeasure) and re-keying when the client asks. No passwords,
 no forwarding, no SFTP. A client that shares no algorithm is refused and told why. The client is being built from
 [`docs/client.md`](docs/client.md): it logs in with one Ed25519 key, the hybrid included, runs one command or a shell,
-with a terminal if asked, and re-keys.
+with a terminal if asked, and re-keys, on the bare target too.
 
 ## Using it
 
@@ -64,7 +64,7 @@ decisions. Three hosts are in this repository:
 
 - [`examples/sshd`](examples/sshd/sshd.cho): Linux and macOS, over cancho's sockets, with a small shell.
 - [`tests/probes/bare.cho`](tests/probes/bare.cho): the shape of a kernel's, with four foreign functions for its
-  drivers and the connection in a region.
+  drivers and the connection in a region; [`bare_client.cho`](tests/probes/bare_client.cho) is the client in one, with six.
 - [`docs/cancho-os.md`](docs/cancho-os.md): what cancho-os has to provide, and the loop.
 
 As a dependency of another project (`cancho.toml`), pinned to a commit:

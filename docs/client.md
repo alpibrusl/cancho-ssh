@@ -458,6 +458,34 @@ About 1,200 lines of cancho for slices 1 to 4, by the server's measure (its `kex
 `server.cho` are 1,543 lines **[measured]**, `wc -l src/*.cho` at `6357f22`), and less, since the client has fewer
 rules to enforce than to obey. No file near 2,000.
 
+**Slice 5, as designed** **[choice]**, before code:
+
+- **A second probe, `tests/probes/bare_client.cho`**, the client in a host shaped like a kernel's, as `bare.cho` is
+  the server in one: no heap, the connection's state in a region, and the machine reached through foreign functions
+  that stand for its drivers. Six of them: `board_receive`, `board_send`, `board_random` and `board_key` as the
+  server's probe has them (the key file is the user's seed, its public key, the one host key it knows, and the user's name padded with zeros:
+  128 bytes),
+  and two a client needs that a server does not, `board_command` (the line it is to run, as a kernel's shell would
+  hand it over, at most `command_cap()`) and `board_write(stream, data)` (the console: 1 the command's output, 2 its
+  errors and what the probe says). The probe offers the hybrid, accepts only the host key it was given, re-keys every
+  `rekey_least()` bytes (16 KiB) so that the exchange runs again and again in the AArch64 code, sends no input, and
+  answers the command's exit status, 255 for anything else, after saying on stream 2 the group agreed and the number
+  of exchanges. It is the host loop of section 11 without a poller: `board_receive` blocks, and is called only when
+  nothing moved, which is the first of the two rules.
+- **`tests/probes/board_client.c`** makes the six of a TCP connection out (`BOARD_PORT`), the kernel's random numbers,
+  the key file (`BOARD_KEYS`), the line (`BOARD_COMMAND`) and the process's standard output and error. It stands for
+  hardware, as `board.c` does, and is not part of the package.
+- **Stage `check`** type-checks the second probe; **stage `bare`** builds it for `aarch64-none-elf`, and its module
+  must call, and not define, exactly those six; **stage `run`** (`scripts/bare_run.py`) links it with
+  `board_client.c`, runs it under `qemu-aarch64`, and logs in with it: to asyncssh's server over the hybrid (so the
+  AArch64 code of `std.mlkem` runs as a client too, its decapsulation being the client's half), to Dropbear's where it
+  can log in, and to OpenSSH's where `sshd` is installed (CI). Per server: a command and its output, kept apart from
+  its errors, its exit status, and `seq 1 20000` (about 100 KB) back whole across at least two exchanges; and a host
+  key that is not the one it knows is refused (`ssh-host-key-refused`, 255, nothing run).
+- **The mutants**: every client mutant is run again with the gate's whole list of the client's checks; the ones the
+  bare run alone would catch are none by design, since it runs the same code the example does, and that is said as
+  measured, not assumed.
+
 ## 12. Decisions, taken
 
 The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as it was proposed:
