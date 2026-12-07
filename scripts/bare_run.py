@@ -96,8 +96,11 @@ def client_runs(qemu, exe, work):
                     continue
                 group = HYBRID if offers_hybrid(server.port) else "curve25519-sha256"
                 got = run(server, "echo hello; echo err >&2; exit 7", server.host_public)
+                # The command's errors are the last the server sent: OpenSSH as root with `LogLevel DEBUG1` puts its own
+                # debug lines on the session's errors before the command's (as `client_interop.py` found).
+                errors = "".join(l + "\n" for l in got[2].splitlines() if not l.startswith("bare: "))
                 check("%s: the bare client, on AArch64, runs a command (%s), its errors apart, its exit status" % (server.name, group),
-                      got[0] == 7 and got[1] == b"hello\n" and got[2].startswith("err\n") and ("bare: exchanged %s\n" % group) in got[2],
+                      got[0] == 7 and got[1] == b"hello\n" and errors.endswith("err\n") and ("bare: exchanged %s\n" % group) in got[2],
                       told(got, server))
                 got = run(server, "seq 1 20000", server.host_public)
                 counted = [int(l.split()[-1]) for l in got[2].splitlines() if l.startswith("bare: key exchanges: ")]
