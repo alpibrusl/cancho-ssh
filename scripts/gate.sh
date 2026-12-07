@@ -8,13 +8,14 @@
 #   --only STAGE   run one stage
 #   --skip STAGE   leave a stage out (more than once is allowed)
 #
-# Stages: fmt (`cancho fmt --check`), files (no source file over 2,000 lines), check (the package with the example,
-# and with the bare probe), bare (the probe builds for aarch64-none-elf and its object calls nothing but its four
-# drivers and the heap's bounds), store (the committed `.cancho-vcs` is what `cancho vcs publish --dir src` writes, so a
+# Stages: fmt (`cancho fmt --check`), files (no source file over 2,000 lines), check (the package with the examples,
+# and with the two bare probes), bare (each probe builds for aarch64-none-elf and its object calls nothing but its
+# drivers, four the server's and six the client's, and the heap's bounds), store (the committed `.cancho-vcs` is what `cancho vcs publish --dir src` writes, so a
 # dependent that pins a commit gets these sources), tests (`cancho test` over tests/*_test.cho, with the number of tests each must
 # pass), interop (scripts/interop.py: OpenSSH's client and others against examples/sshd; scripts/client_interop.py:
 # examples/ssh against OpenSSH's, Dropbear's, asyncssh's and paramiko's servers), hostile (scripts/hostile.py: clients
-# that misbehave; scripts/client_hostile.py: a server that lies), run (scripts/bare_run.py: the bare object, run on AArch64 under qemu, logged in to).
+# that misbehave; scripts/client_hostile.py: a server that lies), run (scripts/bare_run.py: the bare objects, run on AArch64 under qemu: the server
+# logged in to, the client logging in).
 # interop and hostile need python3 with `cryptography` and OpenSSH's client; run also needs a cross compiler and
 # qemu. A stage whose tools are missing fails, except run, which says that it was skipped.
 # Exit status: 0 if every stage ran and passed, 1 if one failed, 2 for a bad call.
@@ -46,6 +47,7 @@ stage() { echo "gate: $1" >&2; }
 
 package="src/auth.cho src/auth_client.cho src/channel.cho src/channel_client.cho src/cipher.cho src/client.cho src/kex.cho src/kex_client.cho src/server.cho src/sha256.cho src/slot.cho src/wire.cho"
 probe="tests/probes/bare.cho examples/sshd/shell.cho $package"
+client_probe="tests/probes/bare_client.cho $package"
 mkdir -p build
 
 if wanted fmt; then
@@ -62,26 +64,36 @@ if wanted files; then
 fi
 
 if wanted check; then
-  stage "check: the package with the two examples, and with the bare probe"
+  stage "check: the package with the two examples, and with the two bare probes"
   "$cancho" check examples/sshd/*.cho $package --std || fail check
   "$cancho" check examples/ssh/*.cho examples/sshd/keys.cho $package --std || fail check
   "$cancho" check $probe --std || fail check
+  "$cancho" check $client_probe --std || fail check
 fi
 
-if wanted bare; then
-  stage "bare: the probe for aarch64-none-elf, and what its object calls"
-  "$cancho" build $probe --std --target aarch64-none-elf --emit ll -o build/bare.ll || fail bare
-  # What the module calls and does not define, read from the module itself so that no AArch64 `nm` is needed. The
-  # LLVM intrinsics are not calls of anything.
-  calls=$(grep -o 'call [^@]*@[A-Za-z0-9_.]*' build/bare.ll | sed 's/.*@//' | sort -u)
+# A probe built for aarch64-none-elf as `build/<name>`, and what its module calls and does not define, which must be
+# `<wanted>` exactly: read from the module itself so that no AArch64 `nm` is needed. The LLVM intrinsics are not calls
+# of anything.
+bare_probe() {
+  name=$1
+  wanted=$2
+  shift 2
+  "$cancho" build "$@" --std --target aarch64-none-elf --emit ll -o "build/$name.ll" || fail bare
+  calls=$(grep -o 'call [^@]*@[A-Za-z0-9_.]*' "build/$name.ll" | sed 's/.*@//' | sort -u)
   undefined=
-  for name in $calls; do
-    case $name in llvm.*) continue ;; esac
-    grep -q "^define .*@$name(" build/bare.ll || undefined="$undefined $name"
+  for called in $calls; do
+    case $called in llvm.*) continue ;; esac
+    grep -q "^define .*@$called(" "build/$name.ll" || undefined="$undefined $called"
   done
-  [ "$undefined" = " board_key board_random board_receive board_send" ] || { echo "gate: the bare module calls and does not define:$undefined" >&2; fail bare; }
-  "$cancho" build $probe --std --target aarch64-none-elf --emit obj -o build/bare.o || fail bare
-  [ "$(od -An -tx1 -N4 build/bare.o | tr -d ' \n')" = "7f454c46" ] || { echo "gate: build/bare.o is not an ELF object" >&2; fail bare; }
+  [ "$undefined" = "$wanted" ] || { echo "gate: the module of $name calls and does not define:$undefined" >&2; fail bare; }
+  "$cancho" build "$@" --std --target aarch64-none-elf --emit obj -o "build/$name.o" || fail bare
+  [ "$(od -An -tx1 -N4 "build/$name.o" | tr -d ' \n')" = "7f454c46" ] || { echo "gate: build/$name.o is not an ELF object" >&2; fail bare; }
+}
+
+if wanted bare; then
+  stage "bare: the probes for aarch64-none-elf, and what their objects call"
+  bare_probe bare " board_key board_random board_receive board_send" $probe
+  bare_probe bare_client " board_command board_key board_random board_receive board_send board_write" $client_probe
 fi
 
 if wanted store; then

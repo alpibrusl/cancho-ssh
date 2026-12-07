@@ -41,7 +41,8 @@ jobs:
   # 9.6: the job above checks the hybrid with
   # asyncssh and skips OpenSSH's. This one runs the same stage where OpenSSH is newer, and there a client without
   # the hybrid is a failure, not a skip. It runs as root, and the container may make a mount namespace, so Dropbear
-  # logs the client's user in there (scripts/servers.py) where the job above, not root, skips it.
+  # logs the client's user in there (scripts/servers.py) where the job above, not root, skips it. Stage `run` here
+  # has the bare client log in to both (docs/client.md, slice 5).
   openssh-hybrid:
     runs-on: ubuntu-24.04
     container:
@@ -56,7 +57,7 @@ jobs:
       - name: tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client dropbear-bin python3 python3-pip
+          DEBIAN_FRONTEND=noninteractive apt-get install -y git clang lld llvm openssh-client dropbear-bin python3 python3-pip qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           # OpenSSH's server alone: its recommended ssh-import-id brings Debian's python3-cryptography, which pip cannot replace
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
           python3 -m pip install --break-system-packages cryptography asyncssh paramiko
@@ -80,3 +81,5 @@ jobs:
           sh /tmp/cancho/scripts/build-standalone.sh --seed --out /tmp/cancho-out --rev "${{ steps.pin.outputs.rev }}"
       - name: the clients, against examples/sshd
         run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho --only interop
+      - name: the bare objects on AArch64, the client logging in to OpenSSH 10 and Dropbear 2025.89
+        run: sh scripts/gate.sh --cancho /tmp/cancho-out/cancho --only run

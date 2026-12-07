@@ -1,0 +1,193 @@
+edition 5;
+
+// bare_client.cho -- the client on a machine with no system (`docs/client.md`, slice 5): a host shaped like a kernel's,
+// in which the network, the random generator, the key file, the line to run and the console are six foreign functions
+// standing for its drivers, and the state of the connection is in a region because there is no heap. `scripts/gate.sh`
+// builds it for `aarch64-none-elf` and reads what the object calls: these six, the two bounds of the heap, and nothing
+// of a libc. `scripts/bare_run.py` links it with `board_client.c` and runs it under qemu against real servers.
+//
+// It offers the hybrid, accepts only the host key it was given, re-keys every `rekey_least()` bytes so that the
+// exchange runs again and again, sends no input, and answers the command's exit status, or 255.
+import ssh_client as ssh;
+
+extern fn board_receive[&f, &b](board: &f Ffi("board"), into: &!b [byte]) -> [ffi("board")] int;
+
+extern fn board_send[&f, &b](board: &f Ffi("board"), data: &b [byte]) -> [ffi("board")] int;
+
+extern fn board_random[&f, &b](board: &f Ffi("board"), into: &!b [byte]) -> [ffi("board")] int;
+
+extern fn board_key[&f, &b](board: &f Ffi("board"), into: &!b [byte]) -> [ffi("board")] int;
+
+extern fn board_command[&f, &b](board: &f Ffi("board"), into: &!b [byte]) -> [ffi("board")] int;
+
+extern fn board_write[&f, &b](board: &f Ffi("board"), stream: int, data: &b [byte]) -> [ffi("board")] int;
+
+fn same[&x, &y](x: &x [byte], y: &y [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var i = 0;
+    while i < len(x) {
+        if int_of(x[i]) != int_of(y[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The decimal digits of `n`, at most 20, into `out`: answers how many.
+fn decimal[&o](n: int, out: &!o [byte]) -> [] int {
+    var digits = 1;
+    var t = n;
+    while t >= 10 && digits < 20 {
+        t = t / 10;
+        digits = digits + 1;
+    }
+    var k = digits;
+    t = n;
+    while k > 0 {
+        k = k - 1;
+        out[k] = byte_of('0' + t % 10);
+        t = t / 10;
+    }
+    return digits;
+}
+
+// Says how it ended, on stream 2: the group, the number of exchanges, and a refusal's tag if there was one.
+// `group` is what `ssh.group` said while the connection was up (0 if no exchange ended), since `exchanged` is false
+// once it is over.
+fn report[&f, &i, &b](board: &f Ffi("board"), ints: &i [int], bytes: &b [byte], ended: int, group: int) -> [ffi("board")] int {
+    region r {
+        let digits = alloc_slice[r](24, byte_of(0));
+        if group > 0 {
+            if group == 2 {
+                board_write(board, 2, "bare: exchanged mlkem768x25519-sha256\n");
+            } else {
+                board_write(board, 2, "bare: exchanged curve25519-sha256\n");
+            }
+            board_write(board, 2, "bare: key exchanges: ");
+            board_write(board, 2, digits[0..decimal(ssh.exchanges(ints, bytes), digits)]);
+            board_write(board, 2, "\n");
+        }
+        if len(ssh.refusal_tag(ended)) > 0 && !ssh.ended_cleanly(ended) {
+            board_write(board, 2, "bare: refused: ");
+            board_write(board, 2, ssh.refusal_tag(ended));
+            board_write(board, 2, "\n");
+        }
+    }
+    return 0;
+}
+
+// One connection, the command run on it: answers its exit status, or 255.
+fn connection[&f](board: &f Ffi("board")) -> [ffi("board")] int {
+    var status = 255;
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        // Packets of 16 KiB: the buffers then fit a region's chunk (64 KiB), as a kernel's would.
+        let bytes = alloc_slice[r](ssh.bytes_len(16384), byte_of(0));
+        let inq = alloc_slice[r](4096, byte_of(0));
+        let seed = alloc_slice[r](32, byte_of(0));
+        let public = alloc_slice[r](32, byte_of(0));
+        let known = alloc_slice[r](32, byte_of(0));
+        let entropy = alloc_slice[r](32, byte_of(0));
+        let user = alloc_slice[r](32, byte_of(0));
+        let line = alloc_slice[r](ssh.command_cap(), byte_of(0));
+        board_key(board, seed);
+        board_key(board, public);
+        board_key(board, known);
+        board_key(board, user);
+        // The user's name, 1 to 32 bytes, padded with zeros to 32.
+        var named = 0;
+        while named < 32 && int_of(user[named]) != 0 {
+            named = named + 1;
+        }
+        board_random(board, entropy);
+        let n = board_command(board, line);
+        var ended = ssh.start(ints, bytes, seed, public, user[0..named], entropy, ssh.pq_offer());
+        if ended == 0 {
+            ended = ssh.rekey_after(ints, bytes, ssh.rekey_least());
+        }
+        if ended == 0 && n > 0 && n <= len(line) {
+            ended = ssh.command(ints, bytes, line[0..n]);
+        }
+        var sent_eof = false;
+        var group = 0;
+        var going = ended == 0 && n > 0 && n <= len(line);
+        var from = 0;
+        var to = 0;
+        while going {
+            // The rule of a host's loop: the network is read only when nothing else moved.
+            var moved = false;
+            if !sent_eof {
+                ssh.send_eof(ints, bytes);
+                sent_eof = true;
+                moved = true;
+            }
+            let out = ssh.pending(ints, bytes);
+            if len(out) > 0 {
+                ssh.sent(ints, bytes, board_send(board, out));
+                moved = true;
+            }
+            if ssh.exchanged(ints) {
+                group = ssh.group(ints);
+            }
+            let want = ssh.wants(ints);
+            if want == ssh.want_nothing() {
+                if len(ssh.pending(ints, bytes)) == 0 {
+                    going = false;
+                }
+            } else if want == ssh.want_host_key() {
+                ssh.host_decide(ints, bytes, same(ssh.host_key(ints, bytes), known));
+                moved = true;
+            } else if want == ssh.want_data() {
+                let data = ssh.received(ints, bytes);
+                if ssh.stream(ints) == ssh.stream_output() {
+                    board_write(board, 1, data);
+                } else if ssh.stream(ints) == ssh.stream_errors() {
+                    board_write(board, 2, data);
+                }
+                ssh.consume(ints, bytes, len(data));
+                moved = true;
+            } else if from < to {
+                // `feed` takes what its buffer has room for: the rest is kept and given again, never dropped.
+                let took = ssh.feed(ints, bytes, inq[from..to]);
+                if took > 0 {
+                    from = from + took;
+                    moved = true;
+                } else if took < 0 {
+                    from = to;
+                    moved = true;
+                }
+            }
+            if going && !moved && from == to {
+                from = 0;
+                to = board_receive(board, inq);
+            }
+        }
+        ended = ssh.failure(ints);
+        report(board, ints, bytes, ended, group);
+        if (ended == 0 || ssh.ended_cleanly(ended)) && ssh.exit_status(ints) >= 0 && ssh.exit_status(ints) <= 255 {
+            status = ssh.exit_status(ints);
+        }
+        ssh.forget(ints, bytes);
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock } = split(world);
+    release(io);
+    release(fs);
+    release(heap);
+    release(args);
+    release(net);
+    release(clock);
+    let board = narrow(ffi, "board");
+    var status = 255;
+    borrow board as &b in {
+        status = connection(b);
+    }
+    release(board);
+    return status;
+}
