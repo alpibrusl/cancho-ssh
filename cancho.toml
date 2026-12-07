@@ -38,3 +38,8 @@ std = true
 name = "client"
 sources = ["tests/client_test.cho", "tests/recorded.cho", "tests/support.cho", "src"]
 std = true
+
+[[test]]
+name = "cert"
+sources = ["tests/cert_test.cho", "tests/support.cho", "src"]
+std = true

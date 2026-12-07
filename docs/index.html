@@ -250,7 +250,7 @@ ssh.feed(ints, bytes, received);                               <span class="c">/
       <tr><th>Needs</th><td>bytes in and out, 32 random bytes a connection</td><td>a POSIX system</td></tr>
       <tr><th>Memory safety</th><td>from the language</td><td>from care, privilege separation and a sandbox</td></tr>
       <tr><th>Post-quantum exchange</th><td>by default</td><td>by default since 10.0</td></tr>
-      <tr><th>Keys</th><td>Ed25519; the client logs in with a user certificate, signed by its host if the host keeps the key</td><td>Ed25519, ECDSA, RSA, FIDO, certificates</td></tr>
+      <tr><th>Keys</th><td>Ed25519; the client logs in with a user certificate, signed by its host if the host keeps the key; certificates read, checked and made (<code>ssh_cert</code>)</td><td>Ed25519, ECDSA, RSA, FIDO, certificates</td></tr>
       <tr><th>Features</th><td>one session</td><td>forwarding, multiplexing, agent, SFTP, jump hosts</td></tr>
       <tr class="us"><th>Review</th><td class="lose">none but its author</td><td>among the most audited code there is</td></tr>
     </tbody>

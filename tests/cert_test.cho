@@ -1,0 +1,388 @@
+edition 7;
+import std.ed25519;
+import std.test;
+import ssh_cert as cert;
+import ssh_test_support as support;
+import ssh_wire as wire;
+
+// `ssh_cert` against OpenSSH (docs/certificates.md, section 3). The CA, the user's and the host's keys were made by
+// `ssh-keygen -t ed25519`; the four certificates by `ssh-keygen -s ca` (OpenSSH 9.6p1), as:
+//   u1  -I run-41 -n agent-builds,reader -V 20261207120000:20261207130000 -O clear -O source-address=10.0.0.0/8
+//       -O force-command=hash -O permit-pty -z 41                                      (a user's)
+//   u2  -I plain -V always:forever -z 0                                                 (no principals, the defaults)
+//   h1  -h -I host-7 -n pi.local,build.example.org -V 20261201000000:20270101000000 -z 18446744073709551615
+//   u3  -I default-ext -n a -V 20261207120000:20261207130000 -z 3
+// and what `ssh-keygen -L` printed for each is what `test_read_finds_what_ssh_keygen_printed` asks.
+
+fn ca_seed() -> [] &static [byte] {
+    return "6b2220dd0394dba9f13bb30a21394d1981d1adbaa2d32e2d63926093fc2d90be";
+}
+
+fn ca_public() -> [] &static [byte] {
+    return "fc11d32bf2e896f203bfae9fd7831af16cd626f14c1cdcbeaa73c1d6dede0748";
+}
+
+fn user_public() -> [] &static [byte] {
+    return "f14a963f6df62160a5de15259a9371c0986872c5aac3d1bff88672a3095fc7ab";
+}
+
+fn host_public() -> [] &static [byte] {
+    return "1b923912a067541a0838dff3cbace8cf6f103c6031a64d28ca69bddd0af6899f";
+}
+
+fn other_seed() -> [] &static [byte] {
+    return "e5492180f7a0f5b55037761ae0b83c0656e5b9a6969635fc506ec96ff878491a";
+}
+
+fn u1() -> [] &static [byte] {
+    return "000000207373682d656432353531392d636572742d763031406f70656e7373682e636f6d0000002076057771438b9e568b3828450a574482f1efa3627db3839f67513705b643403c00000020f14a963f6df62160a5de15259a9371c0986872c5aac3d1bff88672a3095fc7ab0000000000000029000000010000000672756e2d34310000001a0000000c6167656e742d6275696c647300000006726561646572000000006b169fc0000000006b16add0000000410000000d666f7263652d636f6d6d616e640000000800000004686173680000000e736f757263652d616464726573730000000e0000000a31302e302e302e302f38000000120000000a7065726d69742d7074790000000000000000000000330000000b7373682d6564323535313900000020fc11d32bf2e896f203bfae9fd7831af16cd626f14c1cdcbeaa73c1d6dede0748000000530000000b7373682d656432353531390000004044615fe2f1c9b4b5b7739d2e1e3cd58a6d1263d48689f945e49f5c2ae619f828ab25fddf3e287a26d73f72d8a1e2227e063234b1d6b7e166791d4bf1f0ad9b03";
+}
+
+fn u2() -> [] &static [byte] {
+    return "000000207373682d656432353531392d636572742d763031406f70656e7373682e636f6d000000209a3076e648bc90ae06ea1c18cea417e71b9f2362097053c876d0f767e07eeeca00000020f14a963f6df62160a5de15259a9371c0986872c5aac3d1bff88672a3095fc7ab00000000000000000000000100000005706c61696e000000000000000000000000ffffffffffffffff0000000000000082000000157065726d69742d5831312d666f7277617264696e6700000000000000177065726d69742d6167656e742d666f7277617264696e6700000000000000167065726d69742d706f72742d666f7277617264696e67000000000000000a7065726d69742d707479000000000000000e7065726d69742d757365722d72630000000000000000000000330000000b7373682d6564323535313900000020fc11d32bf2e896f203bfae9fd7831af16cd626f14c1cdcbeaa73c1d6dede0748000000530000000b7373682d65643235353139000000403617e0eab084b4d8cf80abbfa654353bbb84f2553534148126915f07170a404d8afec98670776444121184c039a77b5b6836884511901752cb11592312d9a608";
+}
+
+fn h1() -> [] &static [byte] {
+    return "000000207373682d656432353531392d636572742d763031406f70656e7373682e636f6d0000002012c33bfa003a172de95be4399c3612eac993868f6a406b6b312ed2c2bfe0f114000000201b923912a067541a0838dff3cbace8cf6f103c6031a64d28ca69bddd0af6899fffffffffffffffff0000000200000006686f73742d37000000210000000870692e6c6f63616c000000116275696c642e6578616d706c652e6f7267000000006b0e0e00000000006b36ec80000000000000000000000000000000330000000b7373682d6564323535313900000020fc11d32bf2e896f203bfae9fd7831af16cd626f14c1cdcbeaa73c1d6dede0748000000530000000b7373682d6564323535313900000040ce28b9bc37b469dd4ff232863e1077def214fc66ecf14b2cbb102737e7d6e75924bf1ad22610699ae0f7aeebb9b914046ad3f5a761e5992d8c6dada88d0fc80d";
+}
+
+fn u3() -> [] &static [byte] {
+    return "000000207373682d656432353531392d636572742d763031406f70656e7373682e636f6d00000020b7acc1e26d0bcfb185dd173f343c13206140641ac622089377acdd6122d2bf1f00000020f14a963f6df62160a5de15259a9371c0986872c5aac3d1bff88672a3095fc7ab0000000000000003000000010000000b64656661756c742d657874000000050000000161000000006b169fc0000000006b16add00000000000000082000000157065726d69742d5831312d666f7277617264696e6700000000000000177065726d69742d6167656e742d666f7277617264696e6700000000000000167065726d69742d706f72742d666f7277617264696e67000000000000000a7065726d69742d707479000000000000000e7065726d69742d757365722d72630000000000000000000000330000000b7373682d6564323535313900000020fc11d32bf2e896f203bfae9fd7831af16cd626f14c1cdcbeaa73c1d6dede0748000000530000000b7373682d65643235353139000000403c5deb4c08f49fa999cae042073d5cdf6fbf627cf5a4a828955a748c118475cfeb2a6fde8b88fb57a599a781ef1248fef2c22f732883c9311a20fd43dc25b806";
+}
+
+fn noon() -> [] int {
+    return 1796644800;
+}
+
+fn one() -> [] int {
+    return 1796648400;
+}
+
+fn december() -> [] int {
+    return 1796083200;
+}
+
+fn january() -> [] int {
+    return 1798761600;
+}
+
+fn text_at[&b, &f](blob: &b [byte], f: &f [int], at: int, n: int) -> [] &b [byte] {
+    return blob[f[at]..f[at] + f[n]];
+}
+
+fn test_read_finds_what_ssh_keygen_printed() -> [] int {
+    region r {
+        let b = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let at = alloc_slice[r](2, 0);
+        let n = support.unhex(u1(), b);
+        let blob = b[0..n];
+        test.assert_eq(cert.read(blob, f), 0);
+        test.assert_eq(f[cert.f_kind()], cert.user());
+        test.assert_eq(f[cert.f_serial_hi()], 0);
+        test.assert_eq(f[cert.f_serial_lo()], 41);
+        test.assert(wire.equal(text_at(blob, f, cert.f_key_id(), cert.f_key_id_len()), "run-41"));
+        test.assert(support.hex_is(blob[f[cert.f_key()]..f[cert.f_key()] + 32], user_public()));
+        test.assert(support.hex_is(blob[f[cert.f_ca()]..f[cert.f_ca()] + 32], ca_public()));
+        test.assert_eq(f[cert.f_nonce_len()], 32);
+        test.assert(cert.names(blob, f, "agent-builds") && cert.names(blob, f, "reader"));
+        test.assert(!cert.names(blob, f, "agent") && !cert.names(blob, f, "") && !cert.names(blob, f, "readers"));
+        test.assert_eq(f[cert.f_after_hi()], 0);
+        test.assert_eq(f[cert.f_after_lo()], noon());
+        test.assert_eq(f[cert.f_before_lo()], one());
+        test.assert(cert.option(blob, f, true, "force-command", at));
+        test.assert_eq(at[1], 8);
+        test.assert(wire.equal(blob[at[0] + 4..at[0] + 8], "hash") && wire.string_len(blob, at[0]) == 4);
+        test.assert(cert.option(blob, f, true, "source-address", at));
+        test.assert_eq(wire.string_len(blob, at[0]), 10);
+        test.assert(cert.option(blob, f, false, "permit-pty", at));
+        test.assert_eq(at[1], 0);
+        test.assert(!cert.option(blob, f, false, "permit-agent-forwarding", at));
+        test.assert(!cert.option(blob, f, false, "force-command", at));
+        test.assert_eq(f[cert.f_signed()] + 87, n);
+        // valid always and forever: 0, and all ones
+        let m = support.unhex(u2(), b);
+        test.assert_eq(cert.read(b[0..m], f), 0);
+        test.assert_eq(f[cert.f_principals_len()], 0);
+        test.assert_eq(f[cert.f_after_hi()] + f[cert.f_after_lo()], 0);
+        test.assert_eq(f[cert.f_before_hi()], 4294967295);
+        test.assert_eq(f[cert.f_before_lo()], 4294967295);
+        test.assert(cert.option(b[0..m], f, false, "permit-X11-forwarding", at));
+        test.assert(cert.option(b[0..m], f, false, "permit-user-rc", at));
+        // a host's, with the largest serial
+        let h = support.unhex(h1(), b);
+        test.assert_eq(cert.read(b[0..h], f), 0);
+        test.assert_eq(f[cert.f_kind()], cert.host());
+        test.assert_eq(f[cert.f_serial_hi()], 4294967295);
+        test.assert_eq(f[cert.f_serial_lo()], 4294967295);
+        test.assert(support.hex_is(b[f[cert.f_key()]..f[cert.f_key()] + 32], host_public()));
+        test.assert(cert.names(b[0..h], f, "pi.local") && cert.names(b[0..h], f, "build.example.org"));
+        test.assert_eq(f[cert.f_extensions_len()], 0);
+    }
+    return 0;
+}
+
+fn test_check_takes_each_for_its_use() -> [] int {
+    region r {
+        let b = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let ca = alloc_slice[r](32, byte_of(0));
+        support.unhex(ca_public(), ca);
+        var n = support.unhex(u1(), b);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.user(), "reader", noon() + 60), 0);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.user(), "agent-builds", noon()), 0);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.user(), "reader", one() - 1), 0);
+        n = support.unhex(h1(), b);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.host(), "build.example.org", december() + 86400), 0);
+        n = support.unhex(u3(), b);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.user(), "a", noon() + 1), 0);
+        // no principals: nobody, here (OpenSSH would take anybody)
+        n = support.unhex(u2(), b);
+        test.assert_eq(cert.check(b[0..n], f, ca, cert.user(), "root", noon()), cert.not_named());
+    }
+    return 0;
+}
+
+// The fields of `blob`, made again with the CA's seed: the bytes `ssh-keygen` wrote, if `make` writes what it does.
+fn made_again[&b, &o](blob: &b [byte], out: &!o [byte]) -> [] int {
+    var made = -100;
+    region r {
+        let f = alloc_slice[r](cert.facts(), 0);
+        let seed = alloc_slice[r](32, byte_of(0));
+        let ca = alloc_slice[r](32, byte_of(0));
+        let numbers = alloc_slice[r](7, 0);
+        support.unhex(ca_seed(), seed);
+        support.unhex(ca_public(), ca);
+        if cert.read(blob, f) == 0 {
+            numbers[0] = f[cert.f_serial_hi()];
+            numbers[1] = f[cert.f_serial_lo()];
+            numbers[2] = f[cert.f_kind()];
+            numbers[3] = f[cert.f_after_hi()];
+            numbers[4] = f[cert.f_after_lo()];
+            numbers[5] = f[cert.f_before_hi()];
+            numbers[6] = f[cert.f_before_lo()];
+            made = cert.make(out, text_at(blob, f, cert.f_nonce(), cert.f_nonce_len()), blob[f[cert.f_key()]..f[cert.f_key()] + 32], numbers, text_at(blob, f, cert.f_key_id(), cert.f_key_id_len()), text_at(blob, f, cert.f_principals(), cert.f_principals_len()), text_at(blob, f, cert.f_critical(), cert.f_critical_len()), text_at(blob, f, cert.f_extensions(), cert.f_extensions_len()), seed, ca);
+        }
+    }
+    return made;
+}
+
+fn same_as[&h](hex: &h [byte]) -> [] bool {
+    var same = false;
+    region r {
+        let b = alloc_slice[r](600, byte_of(0));
+        let out = alloc_slice[r](600, byte_of(0));
+        let n = support.unhex(hex, b);
+        let m = made_again(b[0..n], out);
+        same = m == n && wire.equal(out[0..m], b[0..n]);
+    }
+    return same;
+}
+
+fn test_make_writes_the_bytes_ssh_keygen_wrote() -> [] int {
+    test.assert(same_as(u1()));
+    test.assert(same_as(u2()));
+    test.assert(same_as(h1()));
+    test.assert(same_as(u3()));
+    return 0;
+}
+
+// A user's certificate of the user's key, made here from lists built with `put_name` and `put_option`.
+fn made[&o, &c, &e](out: &!o [byte], kind: int, critical: &c [byte], extensions: &e [byte], after: int, before: int) -> [] int {
+    var n = 0;
+    region r {
+        let seed = alloc_slice[r](32, byte_of(0));
+        let ca = alloc_slice[r](32, byte_of(0));
+        let key = alloc_slice[r](32, byte_of(0));
+        let nonce = alloc_slice[r](32, byte_of(7));
+        let names = alloc_slice[r](64, byte_of(0));
+        let numbers = alloc_slice[r](7, 0);
+        support.unhex(ca_seed(), seed);
+        support.unhex(ca_public(), ca);
+        support.unhex(user_public(), key);
+        var p = cert.put_name(names, 0, "agent-builds");
+        p = cert.put_name(names, p, "reader");
+        numbers[1] = 9;
+        numbers[2] = kind;
+        numbers[4] = after;
+        numbers[6] = before;
+        n = cert.make(out, nonce, key, numbers, "board:agent:9", names[0..p], critical, extensions, seed, ca);
+    }
+    return n;
+}
+
+fn test_made_here_is_taken() -> [] int {
+    region r {
+        let out = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let ca = alloc_slice[r](32, byte_of(0));
+        let crit = alloc_slice[r](128, byte_of(0));
+        let ext = alloc_slice[r](64, byte_of(0));
+        let at = alloc_slice[r](2, 0);
+        support.unhex(ca_public(), ca);
+        var c = cert.put_option(crit, 0, "force-command", "hash");
+        c = cert.put_option(crit, c, "source-address", "10.0.0.2/32");
+        let e = cert.put_option(ext, 0, "permit-pty", "");
+        let n = made(out, cert.user(), crit[0..c], ext[0..e], noon() - 60, noon() + 3600);
+        test.assert(n > 0);
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon()), 0);
+        test.assert(cert.option(out[0..n], f, true, "source-address", at));
+        test.assert(wire.equal(out[at[0] + 4..at[0] + at[1]], "10.0.0.2/32"));
+        test.assert_eq(f[cert.f_serial_lo()], 9);
+        // the window: a second before it, its first second, its last, and the second it ends
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon() - 61), cert.not_yet());
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon() - 60), 0);
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon() + 3599), 0);
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon() + 3600), cert.expired());
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", -1), cert.not_yet());
+    }
+    return 0;
+}
+
+fn test_check_refuses_each_thing_once() -> [] int {
+    region r {
+        let out = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let ca = alloc_slice[r](32, byte_of(0));
+        let other = alloc_slice[r](32, byte_of(0));
+        let crit = alloc_slice[r](128, byte_of(0));
+        support.unhex(ca_public(), ca);
+        support.unhex(host_public(), other);
+        let n = made(out, cert.user(), "", "", noon(), one());
+        test.assert_eq(cert.check(out[0..n], f, other, cert.user(), "reader", noon()), cert.other_ca());
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "root", noon()), cert.not_named());
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.host(), "reader", noon()), cert.wrong_kind());
+        test.assert_eq(cert.check(out[0..n], f, ca[0..31], cert.user(), "reader", noon()), cert.other_ca());
+        // a byte of the key ID changed: the shape holds, the signature does not
+        out[f[cert.f_key_id()]] = byte_of(int_of(out[f[cert.f_key_id()]]) ^ 1);
+        test.assert_eq(cert.read(out[0..n], f), 0);
+        test.assert_eq(cert.check(out[0..n], f, ca, cert.user(), "reader", noon()), cert.bad_signature());
+        // a critical option this package does not know is a refusal, as OpenSSH's is
+        let c = cert.put_option(crit, 0, "verify-required", "");
+        let m = made(out, cert.user(), crit[0..c], "", noon(), one());
+        test.assert_eq(cert.check(out[0..m], f, ca, cert.user(), "reader", noon()), cert.unknown_critical());
+        // a host's where a user's is asked
+        let h = made(out, cert.host(), "", "", noon(), one());
+        test.assert_eq(cert.check(out[0..h], f, ca, cert.user(), "reader", noon()), cert.wrong_kind());
+        test.assert_eq(cert.check(out[0..h], f, ca, cert.host(), "reader", noon()), 0);
+    }
+    return 0;
+}
+
+fn test_make_refuses_what_it_cannot_write() -> [] int {
+    region r {
+        let out = alloc_slice[r](600, byte_of(0));
+        let ext = alloc_slice[r](128, byte_of(0));
+        // out of lexical order (bytes: `X` is before `p`), and twice
+        var e = cert.put_option(ext, 0, "permit-pty", "");
+        e = cert.put_option(ext, e, "permit-X11-forwarding", "");
+        test.assert_eq(made(out, cert.user(), "", ext[0..e], noon(), one()), cert.out_of_order());
+        e = cert.put_option(ext, 0, "permit-pty", "");
+        e = cert.put_option(ext, e, "permit-pty", "");
+        test.assert_eq(made(out, cert.user(), "", ext[0..e], noon(), one()), cert.out_of_order());
+        e = cert.put_option(ext, 0, "permit-X11-forwarding", "");
+        e = cert.put_option(ext, e, "permit-pty", "");
+        test.assert(made(out, cert.user(), "", ext[0..e], noon(), one()) > 0);
+        // a list that is not one, a kind that is neither, numbers that are not halves, no room
+        test.assert_eq(made(out, cert.user(), "", ext[0..e - 1], noon(), one()), cert.malformed());
+        test.assert_eq(made(out, 3, "", "", noon(), one()), cert.bad_kind());
+        test.assert_eq(made(out, cert.user(), "", "", -1, one()), cert.bad_number());
+        test.assert_eq(made(out, cert.user(), "", "", noon(), 4294967296), cert.bad_number());
+        test.assert_eq(made(out[0..200], cert.user(), "", "", noon(), one()), cert.no_room());
+        test.assert_eq(cert.put_option(ext[0..10], 0, "permit-pty", ""), -1);
+        test.assert_eq(cert.put_name(ext[0..5], 0, "ab"), -1);
+    }
+    return 0;
+}
+
+// Every byte of `hex` changed, and every length cut: each is refused for the use the whole one is good for.
+fn none_changed_is_taken[&h, &p](hex: &h [byte], kind: int, principal: &p [byte], now: int) -> [] int {
+    var taken = 0;
+    region r {
+        let b = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let ca = alloc_slice[r](32, byte_of(0));
+        support.unhex(ca_public(), ca);
+        let n = support.unhex(hex, b);
+        test.assert_eq(cert.check(b[0..n], f, ca, kind, principal, now), 0);
+        var i = 0;
+        while i < n {
+            let was = int_of(b[i]);
+            b[i] = byte_of(was ^ 1);
+            if cert.check(b[0..n], f, ca, kind, principal, now) == 0 {
+                taken = taken + 1;
+            }
+            b[i] = byte_of(was ^ 255);
+            if cert.check(b[0..n], f, ca, kind, principal, now) == 0 {
+                taken = taken + 1;
+            }
+            b[i] = byte_of(was);
+            if cert.check(b[0..i], f, ca, kind, principal, now) == 0 {
+                taken = taken + 1;
+            }
+            i = i + 1;
+        }
+    }
+    return taken;
+}
+
+fn test_no_changed_byte_is_taken() -> [] int {
+    test.assert_eq(none_changed_is_taken(u1(), cert.user(), "reader", noon()), 0);
+    test.assert_eq(none_changed_is_taken(h1(), cert.host(), "pi.local", january() - 1), 0);
+    test.assert_eq(none_changed_is_taken(u3(), cert.user(), "a", noon()), 0);
+    return 0;
+}
+
+// Three thousand blobs: the front of a real certificate, then bytes from a generator, at lengths up to 600. None
+// traps, and none is taken.
+fn test_no_bytes_make_it_trap() -> [] int {
+    region r {
+        let real = alloc_slice[r](600, byte_of(0));
+        let b = alloc_slice[r](600, byte_of(0));
+        let f = alloc_slice[r](cert.facts(), 0);
+        let ca = alloc_slice[r](32, byte_of(0));
+        let at = alloc_slice[r](2, 0);
+        support.unhex(ca_public(), ca);
+        let n = support.unhex(u1(), real);
+        var state = 12345;
+        var taken = 0;
+        var k = 0;
+        while k < 3000 {
+            state = state * 1103515245 + 12345 & 2147483647;
+            let keep = state % (n + 1);
+            state = state * 1103515245 + 12345 & 2147483647;
+            let size = keep + state % (600 - keep + 1);
+            var i = 0;
+            while i < size {
+                if i < keep {
+                    b[i] = real[i];
+                } else {
+                    state = state * 1103515245 + 12345 & 2147483647;
+                    b[i] = byte_of(state >> 8 & 255);
+                }
+                i = i + 1;
+            }
+            if cert.check(b[0..size], f, ca, cert.user(), "reader", noon()) == 0 && size != n {
+                taken = taken + 1;
+            }
+            if cert.read(b[0..size], f) == 0 {
+                cert.names(b[0..size], f, "reader");
+                cert.option(b[0..size], f, true, "force-command", at);
+                cert.option(b[0..size], f, false, "permit-pty", at);
+            }
+            k = k + 1;
+        }
+        test.assert_eq(taken, 0);
+    }
+    return 0;
+}
+
+fn test_every_answer_has_a_tag() -> [] int {
+    var code = 0;
+    while code >= -15 {
+        test.assert(!wire.equal(cert.tag(code), "cert.unknown"));
+        code = code - 1;
+    }
+    test.assert(wire.equal(cert.tag(-16), "cert.unknown"));
+    return 0;
+}
