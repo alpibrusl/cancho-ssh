@@ -24,7 +24,7 @@ confirmed by the board, and Forge acts on no product whose status is draft.
 ## Intents, in order (draft)
 
 1. Narrow the example server's network authority from unbounded to the listening port it is given (from `authority`, `README.md`)
-2. Get the code reviewed by someone other than its author before it guards anything, as the README asks [README only, for the board] (from `README.md`)
+2. Get the code reviewed by someone other than its author before it guards anything, as the README asks (from `README.md`)
 3. Run the bare-target build on a Raspberry Pi, not only under qemu (from #9, `README.md`)
 4. Carry the client on the bare target from its current slices to a usable interactive login to other servers (from #8, #9)
 5. Run the gate on macOS, where it has not yet been run (from `README.md`)
