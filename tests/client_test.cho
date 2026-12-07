@@ -455,10 +455,58 @@ fn test_the_command_is_refused_before_anything_is_sent() -> [] int {
     return 0;
 }
 
+// Slice 4's calls refuse what they cannot send, before anything of it is: a shell with a command, either twice, a
+// terminal's name empty, too long or with a space or a control byte, a size of 0 or past 65,535, a terminal asked for
+// twice, and a re-key limit under 16 KiB or over 1 GiB. Each ends the connection with `ssh-bad-start`.
+fn test_the_shell_the_terminal_and_the_limit_refuse_what_they_cannot_send() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let long = alloc_slice[r](33, byte_of('a'));
+        begin(ints, bytes, 1);
+        let queued = len(ssh.pending(ints, bytes));
+        test.assert_eq(ssh.shell(ints, bytes), 0);
+        test.assert_eq(ssh.terminal(ints, bytes, long[0..32], 65535, 1), 0);
+        test.assert_eq(ssh.rekey_after(ints, bytes, 16384), 0);
+        test.assert_eq(len(ssh.pending(ints, bytes)), queued);
+        test.assert_eq(ssh.terminal(ints, bytes, "xterm", 80, 24), wire.bad_start());
+        test.assert(wire.equal(ssh.refusal_tag(ssh.failure(ints)), "ssh-bad-start"));
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.shell(ints, bytes), 0);
+        test.assert_eq(ssh.shell(ints, bytes), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.command(ints, bytes, "ls"), 0);
+        test.assert_eq(ssh.shell(ints, bytes), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.shell(ints, bytes), 0);
+        test.assert_eq(ssh.command(ints, bytes, "ls"), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, "", 80, 24), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, long, 80, 24), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, "x term", 80, 24), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, "xterm\n", 80, 24), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, "xterm", 0, 24), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.terminal(ints, bytes, "xterm", 80, 65536), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.rekey_after(ints, bytes, ssh.rekey_least() - 1), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.rekey_after(ints, bytes, 1073741825), wire.bad_start());
+        begin(ints, bytes, 1);
+        test.assert_eq(ssh.exchanges(ints, bytes), 0);
+    }
+    return 0;
+}
+
 // 4,000 connections put by hand where the login is under way or the session is open, in the clear, and fed packets of
 // the authentication and connection protocols with generated bodies: half with a body as it comes, half with channel
 // 0 first and a string after, of the length that fills the message half the time. None traps; data that waits is taken a generated amount at a
-// time, and input is written; each is still going or has ended with a refusal that has a tag.
+// time, and input is written; each is still going or has ended with a refusal that has a tag. A third of the open
+// sessions have this side's re-key begun (`docs/client.md` section 11, slice 4), so the answers held then are reached.
 fn test_generated_login_and_session_messages_never_trap() -> [] int {
     region r {
         let ints = alloc_slice[r](ssh.ints_len(), 0);
@@ -469,14 +517,16 @@ fn test_generated_login_and_session_messages_never_trap() -> [] int {
         // generated messages must reach the session's code, not only its first test.
         var reached_data = 0;
         var violations = 0;
+        var held = 0;
         var c = 0;
         while c < 4000 {
             begin(ints, bytes, 1);
             ssh.command(ints, bytes, "generated");
             ssh.sent(ints, bytes, len(ssh.pending(ints, bytes)));
-            // Past the identification and the exchange, as if the keys were none.
+            // Past the identification and the exchange, as if the keys were none, as NEWKEYS leaves it: no KEXINIT out.
             ints[slot.i_phase()] = slot.phase_auth();
             ints[slot.i_kex()] = slot.kex_idle();
+            slot.clear_flag(ints, slot.f_kexinit_sent());
             slot.set_flag(ints, slot.f_request_sent());
             let stage = next(state) % 3;
             if stage > 0 {
@@ -489,6 +539,11 @@ fn test_generated_login_and_session_messages_never_trap() -> [] int {
                 ints[slot.i_remote_window()] = next(state) % 5000;
                 ints[slot.i_remote_max()] = next(state) % 5000;
                 ssh.send_eof(ints, bytes);
+                // A third of the sessions with this side's re-key begun: its KEXINIT out, the answers held (slice 4).
+                if next(state) % 3 == 0 {
+                    slot.set_flag(ints, slot.f_kexinit_sent());
+                    held = held + 1;
+                }
             }
             var rounds = 1 + next(state) % 6;
             while rounds > 0 && ssh.wants(ints) != ssh.want_nothing() {
@@ -538,6 +593,7 @@ fn test_generated_login_and_session_messages_never_trap() -> [] int {
         }
         test.assert(reached_data >= 30);
         test.assert(violations >= 50);
+        test.assert(held >= 300);
     }
     return 0;
 }

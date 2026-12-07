@@ -164,12 +164,14 @@ class Dropbear(Base):
 
 
 class Python(Base):
-    """asyncssh's or paramiko's server, run by `scripts/pyserver.py` in a process of its own."""
+    """asyncssh's or paramiko's server, run by `scripts/pyserver.py` in a process of its own. `rekey`: the server
+    starts a re-key after that many bytes."""
 
-    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None):
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None):
         Base.__init__(self, workdir, user_public, banner)
         self.kex = kex
         self.ciphers = ciphers
+        self.rekey = rekey
 
     def __enter__(self):
         try:
@@ -182,6 +184,8 @@ class Python(Base):
         cmd += ["--kex", self.kex or "", "--ciphers", self.ciphers or "", "--authorized", self.authorized()]
         if self.banner is not None:
             cmd += ["--banner", self.write_file("banner", self.banner)]
+        if self.rekey:
+            cmd += ["--rekey", str(self.rekey)]
         return self.start(cmd)
 
 
@@ -197,13 +201,14 @@ class Paramiko(Python):
 
 class Openssh(Base):
     """OpenSSH's `sshd`, run as the user who runs the test, from a configuration of its own. Missing on a machine
-    without `sshd` (where `openssh-server` is not installed)."""
+    without `sshd` (where `openssh-server` is not installed). `rekey`: its `RekeyLimit`, in bytes."""
     name = "openssh"
 
-    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None):
+    def __init__(self, workdir=None, kex=None, ciphers=None, user_public=None, banner=None, rekey=None):
         Base.__init__(self, workdir, user_public, banner)
         self.kex = kex
         self.ciphers = ciphers
+        self.rekey = rekey
 
     def __enter__(self):
         sshd = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
@@ -221,6 +226,8 @@ class Openssh(Base):
             lines.append("KexAlgorithms " + self.kex)
         if self.ciphers:
             lines.append("Ciphers " + self.ciphers)
+        if self.rekey:
+            lines.append("RekeyLimit %d" % self.rekey)
         with open(config, "w") as f:
             f.write("\n".join(lines) + "\n")
         # sshd wants its own path absolute and a privilege separation directory that exists.

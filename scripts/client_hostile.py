@@ -26,6 +26,10 @@ failed = []
 # ChaCha20-Poly1305 a packet read with the wrong sequence number has its length decrypted with the wrong key: a number
 # that is almost never below the buffer's size, so it is refused as too large before its tag is read (`ssh_slot.
 # next_packet`, as the server does). Those cases name both tags, as `TOO_LARGE_OR_MAC`.
+# The input of a re-key's case, past the 16 KiB `--rekey` the case gives, and a shell's.
+LINES = b"".join(b"line %06d of the re-key check, padded to be long enough to count\n" % k for k in range(6000))
+REKEY = ["--rekey", "16384", "--input", "LINES"]
+
 TOO_LARGE_OR_MAC = ("ssh-packet-too-large", "ssh-bad-mac")
 CASES = [
     ("an honest server, the hybrid", {}, "offer", None),
@@ -89,6 +93,19 @@ CASES = [
     ("a re-key by another host key", {"lies": {"kexinit_in_login", "rekey_other_host"}}, "offer", "ssh-host-key-refused"),
     ("an exit by a signal", {"lies": {"exit_signal"}}, "offer", None),
     ("no exit status", {"lies": {"no_status"}}, "offer", None),
+    # Slice 4: re-keys this side starts (`--rekey`, 400 KB of input), a terminal, a shell. In a re-key the client
+    # starts the lying server takes nothing but the exchange's messages from it until NEWKEYS (`Liar.client_rekey`).
+    ("a re-key this side starts", {"args": REKEY}, "offer", None),
+    ("a re-key this side starts, AES-256-GCM", {"args": REKEY, "ciphers": GCM}, "offer", None),
+    ("a re-key this side starts, curve25519-sha256", {"args": REKEY, "kex": CURVE}, "offer", None),
+    ("requests and data before the server's KEXINIT, answered after NEWKEYS", {"args": REKEY, "lies": {"held_requests"}}, "offer", None),
+    ("CLOSE before the server's KEXINIT, answered after NEWKEYS", {"args": REKEY, "lies": {"held_close"}}, "offer", None),
+    ("a terminal, then the command", {"args": ["--terminal", "xterm-256color", "--size", "100x30"]}, "offer", None),
+    ("a shell", {"args": ["--shell", "--input", "TYPED"]}, "offer", None),
+    ("a shell under a terminal", {"args": ["--shell", "--terminal", "vt100", "--input", "TYPED"]}, "offer", None),
+    ("pty-req refused", {"args": ["--terminal", "xterm"], "lies": {"pty_failure"}}, "offer", "ssh-channel-refused"),
+    ("shell refused", {"args": ["--shell"], "lies": {"shell_failure"}}, "offer", "ssh-channel-refused"),
+    ("an answer more than was asked for", {"lies": {"answer_twice"}}, "offer", "ssh-unexpected-message"),
 ]
 
 # What an honest end looks like, for each case that has one: the exit status, what the output ends with, and what must
@@ -103,6 +120,16 @@ ENDS = {
     "a KEXINIT in the middle of the output, AES-256-GCM": {"log": "re-keyed", "out": b"before after\nran echo hello\n"},
     "a KEXINIT in the middle of the output, curve25519-sha256": {"log": "re-keyed", "out": b"before after\nran echo hello\n"},
     "an exit by a signal": {"code": 255, "err": "ssh: the command ended by a signal\n"},
+    "a re-key this side starts": {"log": "re-keyed by the client", "out": LINES + b"ran echo hello\n", "err": "key exchanges: "},
+    "a re-key this side starts, AES-256-GCM": {"log": "re-keyed by the client", "out": LINES + b"ran echo hello\n"},
+    "a re-key this side starts, curve25519-sha256": {"log": "re-keyed by the client", "out": LINES + b"ran echo hello\n"},
+    "requests and data before the server's KEXINIT, answered after NEWKEYS": {"log": "held answers 100 82",
+                                                                            "out": LINES + b"ran echo hello\n"},
+    "CLOSE before the server's KEXINIT, answered after NEWKEYS": {"only": True, "code": 255, "log": "after the re-key the client sent 97",
+                                                                "err": "ssh: the command ended without an exit status\n"},
+    "a terminal, then the command": {"log": "pty-req xterm-256color 100x30"},
+    "a shell": {"log": "shell", "out": b"typed\nran shell\n"},
+    "a shell under a terminal": {"log": "pty-req vt100 80x24", "out": b"typed\nran shell\n"},
     "no exit status": {"code": 255, "err": "ssh: the command ended without an exit status\n"},
 }
 
@@ -121,8 +148,15 @@ def main():
     user = os.path.join(work, "user")
     with open(user, "wb") as f:
         f.write(os.urandom(32))
+    lines = os.path.join(work, "lines")
+    with open(lines, "wb") as f:
+        f.write(LINES)
+    typed = os.path.join(work, "typed")
+    with open(typed, "wb") as f:
+        f.write(b"typed\n")
     for name, options, pq, tag in CASES:
         options = dict(options)
+        args = options.pop("args", [])
         lies = set(options.pop("lies", set()))
         stranger = "stranger" in lies
         lies.discard("stranger")
@@ -131,12 +165,20 @@ def main():
         public = server.host_public if not stranger else os.urandom(32)
         with open(known, "w") as f:
             f.write("[127.0.0.1]:%d %s\n" % (server.port, key_line(public)))
-        r = subprocess.run([binary, "127.0.0.1", str(server.port), known, user, "alice", "--pq", pq, "--", "echo hello"],
+        files = {"LINES": lines, "TYPED": typed}
+        args = [files.get(a, a) for a in args]
+        command = [] if "--shell" in args else ["--", "echo hello"]
+        r = subprocess.run([binary, "127.0.0.1", str(server.port), known, user, "alice", "--pq", pq] + args + command,
                            capture_output=True, timeout=60)
         server.join()
         err = r.stderr.decode("utf-8", "replace")
         said = "exit %d\nstdout %r\nstderr %s\nlog %r" % (r.returncode, r.stdout[:300], err[-600:], server.log)
-        if tag is None:
+        if tag is None and ENDS.get(name, {}).get("only"):
+            # An end of its own: only what it names, and a clean DISCONNECT.
+            end = ENDS[name]
+            log = " | ".join(server.log)
+            check(name, r.returncode == end["code"] and end["err"] in err and end["log"] in log and "refused" not in err, said)
+        elif tag is None:
             end = ENDS.get(name, {})
             log = " | ".join(server.log)
             check(name, r.returncode == end.get("code", 3) and "exchanged " in err and "signed right by the user's key, as alice" in log

@@ -67,7 +67,7 @@ MUTANTS = [
     ("client: the login's signature is not over the session identifier", "src/auth_client.cho", "let q = wire.put_string(signed, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);", "let q = wire.put_string(signed, 0, bytes[slot.b_cookie()..slot.b_cookie() + 32]);", "client_hostile.py"),
     ("client: a USERAUTH_FAILURE is passed over", "src/auth_client.cho", "        return wire.unexpected_message();\n    }\n    return wire.auth_refused();", "        return wire.unexpected_message();\n    }\n    return 0;", "client_hostile.py"),
     ("client: channel data is taken before the channel is open", "src/channel_client.cho", "    if n < 5 || !slot.has(ints, slot.f_channel_open()) {", "    if n < 5 {", "client_hostile.py"),
-    ("client: exec is sent before the channel is confirmed", "src/channel_client.cho", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !slot.has(ints, slot.f_close_sent());", "client_hostile.py"),
+    ("client: exec is sent before the channel is confirmed", "src/channel_client.cho", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !held(ints) && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());", "    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !held(ints) && !slot.has(ints, slot.f_close_sent());", "client_hostile.py"),
     ("client: exec's refusal is not obeyed", "src/channel_client.cho", "    if !granted {\n        return wire.channel_refused();\n    }\n", "", "client_hostile.py"),
     ("client: a second exit status is taken", "src/channel_client.cho", "        if slot.has(ints, slot.f_exit_kept()) {\n            return wire.channel_violation();\n        }\n", "", "client_hostile.py"),
     ("client: a channel request that wants an answer is not answered", "src/channel_client.cho", "    return send_numbers(ints, bytes, wire.msg_channel_failure());", "    return 0;", "client_hostile.py"),
@@ -76,6 +76,19 @@ MUTANTS = [
     ("client: the server's window is never raised", "src/channel_client.cho", "    if ints[slot.i_stream()] != slot.stream_banner() {\n        ints[slot.i_window_owed()] = ints[slot.i_window_owed()] + took;\n    }\n", "", "client_interop.py"),
     ("client: errors are given as output", "src/channel_client.cho", "        stream = slot.stream_errors();\n        if wire.u32_at", "        stream = slot.stream_output();\n        if wire.u32_at", "client_interop.py"),
     ("client: the command is longer than it may be", "src/client.cho", "    if len(text) > slot.command_cap() {", "    if len(text) > slot.command_cap() + 1000 {", UNIT),
+    # The client's, from slice 4: re-keys it starts, what waits meanwhile, a terminal and a shell.
+    ("client: it never starts a re-key", "src/client.cho", "    if ints[slot.i_since_kex()] < limit || slot.out_free(ints) < 640 {", "    if ints[slot.i_since_kex()] >= 0 {", "client_hostile.py"),
+    ("client: the host's re-key limit is not used", "src/client.cho", "    if limit == 0 {\n        limit = slot.rekey_default();", "    if limit >= 0 {\n        limit = slot.rekey_default();", "client_hostile.py"),
+    ("client: what is read does not count towards a re-key", "src/slot.cho", "    ints[i_packet_total()] = total;\n    count_for_rekey(ints, total);", "    ints[i_packet_total()] = total;", "client_interop.py"),
+    ("client: what is written does not count towards a re-key", "src/slot.cho", "    ints[i_out_end()] = ints[i_out_end()] + total;\n    count_for_rekey(ints, total);", "    ints[i_out_end()] = ints[i_out_end()] + total;", "client_interop.py"),
+    ("client: answers go while its KEXINIT is out", "src/channel_client.cho", "    return slot.has(ints, slot.f_kexinit_sent()) && ints[slot.i_kex()] == slot.kex_idle();", "    return false;", "client_hostile.py"),
+    ("client: data goes while its KEXINIT is out", "src/channel.cho", " && !slot.has(ints, slot.f_kexinit_sent()) && slot.has(ints, slot.f_channel_open())", " && slot.has(ints, slot.f_channel_open())", "client_hostile.py"),
+    ("client: the answers owed are never sent", "src/channel_client.cho", "    while owed > 0 && slot.out_free(ints) >= 64 {", "    while owed < 0 {", "client_hostile.py"),
+    ("client: a CLOSE owed is never answered", "src/channel_client.cho", "    if slot.has(ints, slot.f_close_owed()) {\n        return answer_close(ints, bytes);", "    if false {\n        return answer_close(ints, bytes);", "client_hostile.py"),
+    ("client: pty-req's refusal is not obeyed", "src/channel_client.cho", "        if !granted {\n            return wire.channel_refused();\n        }\n", "", "client_hostile.py"),
+    ("client: a shell is asked for as exec", "src/channel_client.cho", 'p = wire.put_string(m, p, "shell");', 'p = wire.put_string(m, p, "exec");', "client_hostile.py"),
+    ("client: the terminal's columns are sent as its rows", "src/channel_client.cho", "p = wire.put_u32(m, p, ints[slot.i_columns()]);", "p = wire.put_u32(m, p, ints[slot.i_rows()]);", "client_hostile.py"),
+    ("client: an answer more than was asked for is taken", "src/channel_client.cho", "    if !slot.has(ints, slot.f_exec_sent()) || slot.has(ints, slot.f_exec_granted()) {", "    if !slot.has(ints, slot.f_exec_sent()) {", "client_hostile.py"),
     ("example: a banner's control bytes reach the terminal", "examples/ssh/ssh.cho", "                    clean[k] = byte_of('?');", "                    clean[k] = byte_of(c);", "client_hostile.py"),
 ]
 

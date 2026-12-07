@@ -92,8 +92,17 @@ def main():
     open(empty, "wb").close()
     seq = "".join("%d\n" % k for k in range(1, 400001)).encode()
 
-    def run(server, pq, command=(), known=None, key=None, input=None):
+    lines = os.path.join(work, "lines")
+    sent_lines = b"".join(b"line %06d of the re-key check, padded to be long enough to count\n" % k for k in range(6000))
+    with open(lines, "wb") as f:
+        f.write(sent_lines)
+    shell_input = os.path.join(work, "shell_input")
+    with open(shell_input, "wb") as f:
+        f.write(b"echo hi from the shell\nexit 3\n")
+
+    def run(server, pq, command=(), known=None, key=None, input=None, extra=()):
         args = [binary, "127.0.0.1", str(server.port), known or server.known_hosts, key or user, server.user, "--pq", pq]
+        args += list(extra)
         if input:
             args += ["--input", input]
         if command:
@@ -157,6 +166,27 @@ def main():
                         code, out, err = run(server, "offer", ["echo " + "a" * 251])
                         check("%s: a command of 256 bytes, the most" % label, code == 0 and out == b"a" * 251 + b"\n",
                               told(code, out, err, server))
+                        # Slice 4: re-keys this side starts, 6,000 lines out and back with a limit of 16 KiB; a shell; a terminal.
+                        code, out, err = run(server, "offer", ["cat"], input=lines, extra=["--rekey", "16384"])
+                        check("%s: 6,000 lines through cat, across re-keys this side starts" % label,
+                              code == 0 and out == sent_lines and exchanges(err) >= 10, told(code, out, err, server))
+                        # Each way alone: what is read counts towards a re-key, and what is written does. A server goes on sending
+                        # until it reads this side's KEXINIT, up to the window (1 MiB), so a re-key comes after the limit and
+                        # what was on its way: 2.7 MB under a limit of 64 KiB is at least two.
+                        code, out, err = run(server, "offer", ["seq 1 400000"], extra=["--rekey", "65536"])
+                        check("%s: 2.7 MB of output, across re-keys this side starts" % label,
+                              code == 0 and out == seq and exchanges(err) >= 3, told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["cat > /dev/null"], input=big_input, extra=["--rekey", "32768"])
+                        check("%s: 700 KB of input, across re-keys this side starts" % label,
+                              code == 0 and out == b"" and exchanges(err) >= 10, told(code, out, err, server))
+                        code, out, err = run(server, "offer", input=shell_input, extra=["--shell"])
+                        check("%s: a shell, its input, and its exit status" % label,
+                              code == 3 and out == b"hi from the shell\n", told(code, out, err, server))
+                        code, out, err = run(server, "offer", ["tty; echo $TERM; stty size"],
+                                             extra=["--terminal", "xterm-256color", "--size", "100x30"])
+                        check("%s: a terminal, its name and its size" % label,
+                              code == 0 and out.startswith(b"/dev/") and out.endswith(b"\r\nxterm-256color\r\n30 100\r\n"),
+                              told(code, out, err, server))
                         code, out, err = run(server, "offer", ["echo", "hello"], key=other)
                         check("%s: a user key the server does not know is refused" % label,
                               code == 255 and out == b"" and "refused: ssh-auth-refused" in err, told(code, out, err, server))
@@ -179,6 +209,19 @@ def main():
                 else:
                     print("skip %s: %s is not installed" % (label, e))
                 break
+    # Re-keys the server starts: OpenSSH's `RekeyLimit`, asyncssh's and paramiko's own limits, of 16 KiB (Dropbear's is
+    # fixed when it is built).
+    for cls in (servers.Openssh, servers.Asyncssh, servers.Paramiko):
+        try:
+            with cls(work, user_public=user_public, rekey=16384) as server:
+                if not server.logins:
+                    continue
+                code, out, err = run(server, "offer", ["cat"], input=lines)
+                # paramiko starts one and no more under its limit; OpenSSH and asyncssh start one each 16 KiB.
+                check("%s: 6,000 lines through cat, across re-keys the server starts (%d exchanges)" % (cls.name, exchanges(err)),
+                      code == 0 and out == sent_lines and exchanges(err) >= 2, told(code, out, err, server))
+        except servers.Missing as e:
+            print("skip %s's re-keys: %s is not installed" % (cls.name, e))
     # A hashed known hosts file is said to be one, not passed over in silence.
     with servers.Asyncssh(work) as server:
         hashed = os.path.join(work, "hashed")
@@ -189,6 +232,14 @@ def main():
               code == 255 and "hashed names" in err and "refused: ssh-host-key-refused" in err, err)
     print("all passed" if not failed else "%d failed" % len(failed))
     return 1 if failed else 0
+
+
+def exchanges(err):
+    """How many key exchanges the client said it made: 1 when it said nothing."""
+    for line in err.splitlines():
+        if line.startswith("ssh: key exchanges: "):
+            return int(line.split(": ")[2])
+    return 1
 
 
 def public_of(seed):

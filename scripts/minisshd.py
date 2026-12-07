@@ -258,6 +258,34 @@ class Liar:
         self.exchange(mine, theirs, False)
         self.log.append("re-keyed")
 
+    def client_rekey(self, theirs):
+        """A key exchange the client started with `theirs`. Before this server's KEXINIT, the lies that send what a
+        server may still send before it has seen the client's: then the exchange, in which `expect` takes nothing but
+        its messages, so a client that sent anything else in that time is caught. After NEWKEYS the answers the client
+        owed come first. Answers False when the session is over (the CLOSE sent before)."""
+        lie = self.lies
+        first = not self.client_rekeyed
+        self.client_rekeyed = True
+        if first and "held_requests" in lie:
+            self.send(bytes([98]) + u32(0) + string(b"keepalive@openssh.com") + b"\1")
+            self.send(bytes([80]) + string(b"keepalive@openssh.com") + b"\1")
+            self.send(bytes([94]) + u32(0) + string(b"held "))
+        if first and "held_close" in lie:
+            self.send(bytes([96]) + u32(0))
+            self.send(bytes([97]) + u32(0))
+        mine = self.kexinit(first=False)
+        self.send(mine)
+        if not self.negotiate(theirs):
+            return False
+        self.exchange(mine, theirs, False)
+        self.log.append("re-keyed by the client")
+        if first and "held_requests" in lie:
+            self.log.append("held answers %d %d" % (self.answer(), self.answer()))
+        if first and "held_close" in lie:
+            self.log.append("after the re-key the client sent %d" % self.answer())
+            return False
+        return True
+
     def answer(self):
         """The number of the client's answer to a request: the next message that is not data, EOF or a window, which
         are kept for the session."""
@@ -275,6 +303,7 @@ class Liar:
     def run(self):
         lie = self.lies
         self.early = []
+        self.client_rekeyed = False
         for k in range(self.lines):
             self.sock.sendall(b"a line before the identification %d\r\n" % k)
         self.banner_line = b"SSH-2.0-minisshd"
@@ -369,12 +398,30 @@ class Liar:
         request = Reader(self.expect(98))
         request.byte()
         assert request.u32() == 5
-        assert request.string() == b"exec" and request.byte() == 1
-        command = request.string()
-        self.log.append("exec %r" % command)
-        if "exec_failure" in lie:
+        kind = request.string()
+        assert request.byte() == 1
+        if kind == b"pty-req":
+            term, columns, rows, width, height, modes = request.string(), request.u32(), request.u32(), request.u32(), request.u32(), request.string()
+            assert request.at == len(request.data) and (width, height, modes) == (0, 0, b"\0")
+            self.log.append("pty-req %s %dx%d" % (term.decode(), columns, rows))
+            self.send(bytes([100 if "pty_failure" in lie else 99]) + u32(chan))
+            request = Reader(self.expect(98))
+            request.byte()
+            assert request.u32() == 5
+            kind = request.string()
+            assert request.byte() == 1
+        if kind == b"shell":
+            command = b"shell"
+            self.log.append("shell")
+        else:
+            assert kind == b"exec"
+            command = request.string()
+            self.log.append("exec %r" % command)
+        if "exec_failure" in lie or "shell_failure" in lie and kind == b"shell":
             self.send(bytes([100]) + u32(chan))
         self.send(bytes([99]) + u32(chan))
+        if "answer_twice" in lie:
+            self.send(bytes([99]) + u32(chan))
         if "kexinit_in_data" in lie:
             self.send(bytes([94]) + u32(chan) + string(b"before "))
             self.rekey()
@@ -396,6 +443,9 @@ class Liar:
                 given += d.string()
             elif p[0] == 96:
                 break
+            elif p[0] == 20:
+                if not self.client_rekey(p):
+                    return
             elif p[0] != 93:
                 raise AssertionError("expected data or EOF, got %d" % p[0])
         self.log.append("input %d bytes, then EOF" % len(given))
@@ -418,6 +468,8 @@ class Liar:
         # What the client says next: its CLOSE, then a DISCONNECT.
         while True:
             p = self.next_message()
+            if p[0] == 20:
+                self.client_rekey(p)
             if p[0] == 97:
                 self.log.append("client closed")
             if p[0] == 1:

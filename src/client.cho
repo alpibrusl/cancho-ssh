@@ -301,7 +301,7 @@ fn dispatch[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] i
         return wire.unexpected_message();
     }
     if kind == wire.msg_global_request() {
-        return channel.on_global_request(ints, bytes, at, n);
+        return chan.on_global_request(ints, bytes, at, n);
     }
     if kind == wire.msg_channel_open_confirmation() {
         return chan.on_confirmation(ints, bytes, at, n);
@@ -335,6 +335,26 @@ fn dispatch[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] i
     return unimplemented(ints, bytes);
 }
 
+// The re-key this side starts (`docs/client.md` section 4): once the bytes either way since the last exchange reach
+// the host's limit (1 GiB unless it set one), with the session's channel open and no exchange begun. Its KEXINIT
+// goes; until the server's NEWKEYS, `chan.held` keeps back all but messages 1 to 49.
+fn rekey_due[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if ints[slot.i_phase()] != slot.phase_open() || ints[slot.i_kex()] != slot.kex_idle() || slot.has(ints, slot.f_kexinit_sent()) {
+        return 0;
+    }
+    if !slot.has(ints, slot.f_channel_open()) || slot.has(ints, slot.f_close_sent()) || slot.has(ints, slot.f_close_owed()) {
+        return 0;
+    }
+    var limit = wire.u32_at(bytes, slot.b_rekey_limit());
+    if limit == 0 {
+        limit = slot.rekey_default();
+    }
+    if ints[slot.i_since_kex()] < limit || slot.out_free(ints) < 640 {
+        return 0;
+    }
+    return kexc.send_kexinit(ints, bytes);
+}
+
 // Opens and answers packets until one needs the host, the input runs out, or the output buffer has no room for a
 // reply. 0, or the refusal the connection ended with.
 fn run[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
@@ -366,6 +386,9 @@ fn run[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
                 }
                 if handled >= 0 {
                     handled = chan.step(ints, bytes);
+                }
+                if handled >= 0 {
+                    handled = rekey_due(ints, bytes);
                 }
                 if handled < 0 {
                     fail(ints, bytes, handled);
@@ -520,7 +543,7 @@ pub fn command[&i, &b, &c](ints: &!i [int], bytes: &!b [byte], text: &c [byte]) 
     if len(text) > slot.command_cap() {
         return fail(ints, bytes, wire.command_too_long());
     }
-    if len(text) == 0 || ints[slot.i_command_len()] > 0 {
+    if len(text) == 0 || ints[slot.i_command_len()] > 0 || slot.has(ints, slot.f_shell_wanted()) {
         return fail(ints, bytes, wire.bad_start());
     }
     copy_into(bytes[slot.b_command()..slot.b_command() + len(text)], text);
@@ -534,6 +557,83 @@ pub fn command[&i, &b, &c](ints: &!i [int], bytes: &!b [byte], text: &c [byte]) 
 
 pub fn command_cap() -> [] int {
     return slot.command_cap();
+}
+
+// A shell instead of a command (`shell`): once, before or after the login, and not with `command`, else
+// `ssh-bad-start`. Its input is `write`'s and its output `received`'s, as a command's.
+pub fn shell[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if ints[slot.i_command_len()] > 0 || slot.has(ints, slot.f_shell_wanted()) {
+        return fail(ints, bytes, wire.bad_start());
+    }
+    slot.set_flag(ints, slot.f_shell_wanted());
+    let stepped = chan.step(ints, bytes);
+    if stepped < 0 {
+        return fail(ints, bytes, stepped);
+    }
+    return 0;
+}
+
+// A terminal for the session (`pty-req`), asked before the command or the shell: its name (`TERM`), 1 to
+// `terminal_cap()` bytes of printable ASCII, and its size, 1 to 65,535 columns and rows. Once, and before `exec` or
+// `shell` went, else `ssh-bad-start`. A server that refuses it is `ssh-channel-refused`.
+pub fn terminal[&i, &b, &n](ints: &!i [int], bytes: &!b [byte], name: &n [byte], columns: int, rows: int) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    var bad = slot.has(ints, slot.f_pty_wanted()) || slot.has(ints, slot.f_exec_sent());
+    if len(name) < 1 || len(name) > slot.terminal_cap() || columns < 1 || columns > 65535 || rows < 1 || rows > 65535 {
+        bad = true;
+    }
+    var k = 0;
+    while k < len(name) && !bad {
+        let c = int_of(name[k]);
+        if c < 33 || c > 126 {
+            bad = true;
+        }
+        k = k + 1;
+    }
+    if bad {
+        return fail(ints, bytes, wire.bad_start());
+    }
+    slot.zero(bytes, slot.b_terminal(), slot.terminal_cap());
+    copy_into(bytes[slot.b_terminal()..slot.b_terminal() + len(name)], name);
+    ints[slot.i_columns()] = columns;
+    ints[slot.i_rows()] = rows;
+    slot.set_flag(ints, slot.f_pty_wanted());
+    let stepped = chan.step(ints, bytes);
+    if stepped < 0 {
+        return fail(ints, bytes, stepped);
+    }
+    return 0;
+}
+
+pub fn terminal_cap() -> [] int {
+    return slot.terminal_cap();
+}
+
+// The host's limit for the re-key this side starts: after `n` bytes either way since the last exchange, from
+// `rekey_least()` (16 KiB) to 1 GiB, the default; else `ssh-bad-start`. As OpenSSH's `RekeyLimit`.
+pub fn rekey_after[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int {
+    if ints[slot.i_phase()] == slot.phase_ended() {
+        return ints[slot.i_failure()];
+    }
+    if n < slot.rekey_least() || n > slot.rekey_default() {
+        return fail(ints, bytes, wire.bad_start());
+    }
+    wire.put_u32(bytes, slot.b_rekey_limit(), n);
+    return 0;
+}
+
+pub fn rekey_least() -> [] int {
+    return slot.rekey_least();
+}
+
+// How many key exchanges have ended: 1 after the first, one more for each re-key, whichever side started it.
+pub fn exchanges[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] int {
+    return wire.u32_at(bytes, slot.b_exchanges());
 }
 
 // Which stream the bytes that wait are (`want_data`): `stream_output`, `stream_errors` or `stream_banner`. A banner is
@@ -577,6 +677,10 @@ pub fn write[&i, &b, &d](ints: &!i [int], bytes: &!b [byte], data: &d [byte]) ->
     if wrote < 0 {
         return fail(ints, bytes, wrote);
     }
+    let due = rekey_due(ints, bytes);
+    if due < 0 {
+        return fail(ints, bytes, due);
+    }
     return wrote;
 }
 
@@ -598,7 +702,7 @@ pub fn authenticated[&i](ints: &i [int]) -> [] bool {
     return ints[slot.i_phase()] == slot.phase_open();
 }
 
-// Is the session channel open? (`command_granted`: and did the server grant `exec` on it?)
+// Is the session channel open? (`command_granted`: and did the server grant `exec`, or `shell`, on it?)
 pub fn session_open[&i](ints: &i [int]) -> [] bool {
     return slot.has(ints, slot.f_channel_open()) && ints[slot.i_phase()] == slot.phase_open();
 }

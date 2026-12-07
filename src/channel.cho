@@ -31,8 +31,10 @@ fn data_max[&i](ints: &i [int]) -> [] int {
 }
 
 // May a channel message be sent now? Not during a key exchange (RFC 4253 section 7.1), and not after CLOSE.
+// Not while a KEXINIT this side sent is out: the client's re-key (`docs/client.md` section 11, slice 4); on the server
+// that flag is set only with the exchange already begun.
 fn open_to_send[&i](ints: &i [int]) -> [] bool {
-    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());
+    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !slot.has(ints, slot.f_kexinit_sent()) && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());
 }
 
 // Queues a message that is its number and the client's channel number, then `extra` 32-bit words (0, 1 or 2).

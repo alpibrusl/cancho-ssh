@@ -422,6 +422,7 @@ pub fn on_newkeys[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int 
     slot.clear_flag(ints, slot.f_newkeys_sent());
     ints[slot.i_kex()] = slot.kex_idle();
     ints[slot.i_since_kex()] = 0;
+    wire.put_u32(bytes, slot.b_exchanges(), wire.u32_at(bytes, slot.b_exchanges()) + 1);
     if ints[slot.i_phase()] == slot.phase_kex() {
         ints[slot.i_phase()] = slot.phase_service();
     }

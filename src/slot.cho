@@ -387,6 +387,29 @@ pub fn f_exit_kept() -> [] int {
     return 524288;
 }
 
+// The client's, from slice 4 (`docs/client.md` section 11): the host asked for a terminal; `pty-req` went; its answer
+// came; the host asked for a shell; the server's CHANNEL_CLOSE came while this side's KEXINIT was out, and the answer
+// waits for NEWKEYS.
+pub fn f_pty_wanted() -> [] int {
+    return 1048576;
+}
+
+pub fn f_pty_sent() -> [] int {
+    return 2097152;
+}
+
+pub fn f_pty_answered() -> [] int {
+    return 4194304;
+}
+
+pub fn f_shell_wanted() -> [] int {
+    return 8388608;
+}
+
+pub fn f_close_owed() -> [] int {
+    return 16777216;
+}
+
 pub fn has[&i](ints: &i [int], flag: int) -> [] bool {
     return ints[i_flags()] & flag != 0;
 }
@@ -458,6 +481,51 @@ pub fn b_user() -> [] int {
 
 pub fn b_auth_key() -> [] int {
     return 720;
+}
+
+// The client's terminal name, in the server's `b_auth_key`, which the client does not use: at most 32 bytes, a NUL
+// after it when it is shorter (`docs/client.md` section 11, slice 4).
+pub fn b_terminal() -> [] int {
+    return 720;
+}
+
+pub fn terminal_cap() -> [] int {
+    return 32;
+}
+
+// The client's four counters, four bytes each, in the 16 bytes after the command, which neither role used: the
+// CHANNEL_FAILUREs and REQUEST_FAILUREs owed while this side's KEXINIT is out, the exchanges that have ended, and the
+// host's limit for a re-key (0: `rekey_default()`).
+pub fn b_owed_channel() -> [] int {
+    return 1008;
+}
+
+pub fn b_owed_global() -> [] int {
+    return 1012;
+}
+
+pub fn b_exchanges() -> [] int {
+    return 1016;
+}
+
+pub fn b_rekey_limit() -> [] int {
+    return 1020;
+}
+
+pub fn rekey_default() -> [] int {
+    return 1073741824;
+}
+
+pub fn rekey_least() -> [] int {
+    return 16384;
+}
+
+// What the client counts towards a re-key: every packet's length on the wire, either way. The server's place stays 0.
+pub fn count_for_rekey[&i](ints: &!i [int], total: int) -> [] int {
+    if ints[i_role()] == role_client() {
+        ints[i_since_kex()] = ints[i_since_kex()] + total;
+    }
+    return 0;
 }
 
 pub fn command_cap() -> [] int {
@@ -632,6 +700,7 @@ pub fn next_packet[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     ints[i_packet_seq()] = seq;
     ints[i_read_seq()] = seq + 1;
     ints[i_packet_total()] = total;
+    count_for_rekey(ints, total);
     ints[i_payload_len()] = n - pad - 1;
     return n - pad - 1;
 }
@@ -751,6 +820,7 @@ pub fn queue_packet2[&i, &b, &h, &t](ints: &!i [int], bytes: &!b [byte], head: &
     }
     ints[i_write_seq()] = seq + 1;
     ints[i_out_end()] = ints[i_out_end()] + total;
+    count_for_rekey(ints, total);
     return 0;
 }
 

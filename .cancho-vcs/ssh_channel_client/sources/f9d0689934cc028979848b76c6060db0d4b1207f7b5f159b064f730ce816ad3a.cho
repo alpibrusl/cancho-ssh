@@ -17,7 +17,58 @@ fn data_max[&i](ints: &i [int]) -> [] int {
 }
 
 fn can_send[&i](ints: &i [int]) -> [] bool {
-    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());
+    return ints[slot.i_phase()] == slot.phase_open() && ints[slot.i_kex()] == slot.kex_idle() && !held(ints) && slot.has(ints, slot.f_channel_open()) && !slot.has(ints, slot.f_close_sent());
+}
+
+// This side's KEXINIT is out and the server's has not come: what the server sent before it saw ours is still read,
+// but nothing is sent but messages 1 to 49 (RFC 4253 section 7.1); the answers owed wait for NEWKEYS.
+pub fn held[&i](ints: &i [int]) -> [] bool {
+    return slot.has(ints, slot.f_kexinit_sent()) && ints[slot.i_kex()] == slot.kex_idle();
+}
+
+fn owed_most() -> [] int {
+    return 64;
+}
+
+// One more answer owed in the counter at `at`, or `ssh-output-full` past `owed_most`: no room to keep it.
+fn owe[&b](bytes: &!b [byte], at: int) -> [] int {
+    let owed = wire.u32_at(bytes, at);
+    if owed >= owed_most() {
+        return wire.output_full();
+    }
+    wire.put_u32(bytes, at, owed + 1);
+    return 0;
+}
+
+// The answers owed, as many as the output buffer has room for: answers to one kind of request go in order, and the
+// two kinds are answered on their own. 1 while any is still owed.
+fn pay[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    var owed = wire.u32_at(bytes, slot.b_owed_channel());
+    while owed > 0 && slot.out_free(ints) >= 64 {
+        let sent = send_numbers(ints, bytes, wire.msg_channel_failure());
+        if sent < 0 {
+            return sent;
+        }
+        owed = owed - 1;
+        wire.put_u32(bytes, slot.b_owed_channel(), owed);
+    }
+    var global = wire.u32_at(bytes, slot.b_owed_global());
+    while global > 0 && slot.out_free(ints) >= 64 {
+        var sent = 0;
+        region r {
+            let m = alloc_slice[r](1, byte_of(wire.msg_request_failure()));
+            sent = slot.queue_packet(ints, bytes, m);
+        }
+        if sent < 0 {
+            return sent;
+        }
+        global = global - 1;
+        wire.put_u32(bytes, slot.b_owed_global(), global);
+    }
+    if owed > 0 || global > 0 {
+        return 1;
+    }
+    return 0;
 }
 
 // Is the message of `n` bytes at `at` for the channel that is open? Every channel message begins with its number.
@@ -58,29 +109,76 @@ pub fn send_open[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     return 0;
 }
 
-// What waits to be sent and now can be: `exec` once the channel is open and the host gave a command, then EOF once
-// `exec` went and the host has no more input. Called after every packet, and by the host's calls that change either.
+// What waits to be sent and now can be, in this order: the answers owed from while this side's KEXINIT was out, the
+// window, `pty-req` if the host asked for a terminal, `exec` or `shell` once the channel is open and the host said
+// which, EOF once that went and the host has no more input, and a CLOSE owed. Called after every packet, and by the
+// host's calls that change any of them.
 pub fn step[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     if !can_send(ints) {
         return 0;
     }
+    let paid = pay(ints, bytes);
+    if paid < 0 {
+        return paid;
+    }
+    if paid > 0 {
+        return 0;
+    }
+    let adjusted = channel.adjust(ints, bytes);
+    if adjusted < 0 {
+        return adjusted;
+    }
+    if slot.has(ints, slot.f_pty_wanted()) && !slot.has(ints, slot.f_pty_sent()) && slot.out_free(ints) >= slot.terminal_cap() + 128 {
+        var sent = 0;
+        region r {
+            let m = alloc_slice[r](64 + slot.terminal_cap(), byte_of(0));
+            var p = wire.put_byte(m, 0, wire.msg_channel_request());
+            p = wire.put_u32(m, p, ints[slot.i_remote_id()]);
+            p = wire.put_string(m, p, "pty-req");
+            p = wire.put_byte(m, p, 1);
+            p = wire.put_string(m, p, bytes[slot.b_terminal()..slot.b_terminal() + terminal_len(bytes)]);
+            p = wire.put_u32(m, p, ints[slot.i_columns()]);
+            p = wire.put_u32(m, p, ints[slot.i_rows()]);
+            p = wire.put_u32(m, p, 0);
+            p = wire.put_u32(m, p, 0);
+            // The terminal's modes: none but the end, TTY_OP_END (RFC 4254 section 8).
+            p = wire.put_u32(m, p, 1);
+            p = wire.put_byte(m, p, 0);
+            sent = slot.queue_packet(ints, bytes, m[0..p]);
+        }
+        if sent < 0 {
+            return sent;
+        }
+        slot.set_flag(ints, slot.f_pty_sent());
+    }
     let cl = ints[slot.i_command_len()];
-    if cl > 0 && !slot.has(ints, slot.f_exec_sent()) && slot.out_free(ints) >= cl + 128 {
+    let shell = slot.has(ints, slot.f_shell_wanted());
+    let ready = !slot.has(ints, slot.f_pty_wanted()) || slot.has(ints, slot.f_pty_sent());
+    if (cl > 0 || shell) && ready && !slot.has(ints, slot.f_exec_sent()) && slot.out_free(ints) >= cl + 128 {
         var sent = 0;
         region r {
             let m = alloc_slice[r](32 + slot.command_cap(), byte_of(0));
             var p = wire.put_byte(m, 0, wire.msg_channel_request());
             p = wire.put_u32(m, p, ints[slot.i_remote_id()]);
-            p = wire.put_string(m, p, "exec");
-            p = wire.put_byte(m, p, 1);
-            p = wire.put_string(m, p, bytes[slot.b_command()..slot.b_command() + cl]);
+            if shell {
+                p = wire.put_string(m, p, "shell");
+                p = wire.put_byte(m, p, 1);
+            } else {
+                p = wire.put_string(m, p, "exec");
+                p = wire.put_byte(m, p, 1);
+                p = wire.put_string(m, p, bytes[slot.b_command()..slot.b_command() + cl]);
+            }
             sent = slot.queue_packet(ints, bytes, m[0..p]);
         }
         if sent < 0 {
             return sent;
         }
         slot.set_flag(ints, slot.f_exec_sent());
-        ints[slot.i_session()] = channel.session_command();
+        if shell {
+            ints[slot.i_session()] = channel.session_shell();
+        } else {
+            ints[slot.i_session()] = channel.session_command();
+        }
     }
     if slot.has(ints, slot.f_eof_wanted()) && slot.has(ints, slot.f_exec_sent()) && !slot.has(ints, slot.f_eof_sent()) && slot.out_free(ints) >= 64 {
         let sent = send_numbers(ints, bytes, wire.msg_channel_eof());
@@ -89,7 +187,47 @@ pub fn step[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
         }
         slot.set_flag(ints, slot.f_eof_sent());
     }
+    if slot.has(ints, slot.f_close_owed()) {
+        return answer_close(ints, bytes);
+    }
     return 0;
+}
+
+// The length of the terminal's name: up to the first NUL, or all of its place.
+fn terminal_len[&b](bytes: &b [byte]) -> [] int {
+    var n = 0;
+    while n < slot.terminal_cap() && int_of(bytes[slot.b_terminal() + n]) != 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+// The server's CHANNEL_CLOSE answered with this side's, and the connection is over: `host_closed`.
+fn answer_close[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    if !slot.has(ints, slot.f_close_sent()) {
+        let sent = send_numbers(ints, bytes, wire.msg_channel_close());
+        if sent < 0 {
+            return sent;
+        }
+        slot.set_flag(ints, slot.f_close_sent());
+    }
+    return wire.host_closed();
+}
+
+// GLOBAL_REQUEST: as the server's code answers it (`REQUEST_FAILURE` when it wants an answer), except that while this
+// side's KEXINIT is out the answer is owed.
+pub fn on_global_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> [] int {
+    if !held(ints) {
+        return channel.on_global_request(ints, bytes, at, n);
+    }
+    let tl = wire.string_len(bytes[at..at + n], 1);
+    if tl < 0 || 5 + tl + 1 > n {
+        return wire.decode();
+    }
+    if int_of(bytes[at + 5 + tl]) == 0 {
+        return 0;
+    }
+    return owe(bytes, slot.b_owed_global());
 }
 
 // CHANNEL_OPEN_CONFIRMATION, the payload of `n` bytes at `at`: the server's number for the channel, its window and its
@@ -128,6 +266,14 @@ pub fn on_answer[&i, &b](ints: &!i [int], bytes: &b [byte], at: int, n: int, gra
     }
     if n != 5 {
         return wire.decode();
+    }
+    if slot.has(ints, slot.f_pty_sent()) && !slot.has(ints, slot.f_pty_answered()) {
+        // A server answers a channel's requests in order (RFC 4254 section 5.4): the first answer is `pty-req`'s.
+        if !granted {
+            return wire.channel_refused();
+        }
+        slot.set_flag(ints, slot.f_pty_answered());
+        return 0;
     }
     if !slot.has(ints, slot.f_exec_sent()) || slot.has(ints, slot.f_exec_granted()) {
         return wire.unexpected_message();
@@ -174,6 +320,9 @@ pub fn on_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     }
     if !reply || slot.has(ints, slot.f_close_sent()) {
         return 0;
+    }
+    if held(ints) {
+        return owe(bytes, slot.b_owed_channel());
     }
     return send_numbers(ints, bytes, wire.msg_channel_failure());
 }
@@ -251,12 +400,13 @@ pub fn on_close[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
     if n != 5 {
         return wire.decode();
     }
-    if !slot.has(ints, slot.f_close_sent()) {
-        let sent = send_numbers(ints, bytes, wire.msg_channel_close());
-        if sent < 0 {
-            return sent;
+    if held(ints) {
+        // This side's KEXINIT is out: the answer waits for NEWKEYS (`step`), and nothing more comes on the channel.
+        if slot.has(ints, slot.f_close_owed()) {
+            return wire.channel_violation();
         }
-        slot.set_flag(ints, slot.f_close_sent());
+        slot.set_flag(ints, slot.f_close_owed());
+        return 0;
     }
-    return wire.host_closed();
+    return answer_close(ints, bytes);
 }
