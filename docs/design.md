@@ -330,12 +330,15 @@ survivor of the first run is what that is worth.
 The client's slice 2 ([`client.md`](client.md) section 11) adds nine, whose names begin `client:`, all caught: five by
 the lying server, two by the client's interoperation, two by `tests`. Slice 3 adds thirteen (the login and the
 session, and one of `examples/ssh`, whose name begins `example:`), all caught: ten by the lying server, two by the
-client's interoperation, one by `tests`. The server's 34 are unchanged.
+client's interoperation, one by `tests`. Slice 4 adds twelve (re-keys the client starts, what it holds meanwhile, a
+terminal and a shell), all caught: ten by the lying server, two by the client's interoperation. The server's 34 are
+unchanged.
 
 ## 10. What this does not do
 
-- **A client of one command.** [`client.md`](client.md) is its design; it logs in with one Ed25519 key and runs one
-  command (slice 3). It does not yet start a re-key itself, or open a shell or a terminal (slice 4).
+- **A client of one session.** [`client.md`](client.md) is its design; it logs in with one Ed25519 key and runs one
+  command or a shell, with a terminal if asked, and re-keys (slices 3 and 4). It is not yet built for the bare target
+  (slice 5), and has no terminal of its own in raw mode (cancho has no call for one).
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
   has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
   speed was not measured.

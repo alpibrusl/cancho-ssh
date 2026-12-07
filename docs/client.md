@@ -1,9 +1,9 @@
 # An SSH client with no system under it
 
-> **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slices 1 to 3
-> built** (section 11): the key exchange, the host's question, the login with one Ed25519 key and one `exec` session,
-> judged by Dropbear's, asyncssh's and paramiko's servers here, OpenSSH's in CI and a lying server; re-keys this side
-> starts, `shell` and `pty-req` are slice 4's. Asked by the owner on 2026-12-05,
+> **Status: designed; the five decisions of section 12 taken as proposed** (the owner, 2026-12-05). **Slices 1 to 4
+> built** (section 11): the key exchange, the host's question, the login with one Ed25519 key, one `exec` or `shell`
+> session with a terminal if asked, and re-keys either side starts, judged by Dropbear's, asyncssh's and paramiko's
+> servers here, OpenSSH's in CI and a lying server; the bare build is slice 5's. Asked by the owner on 2026-12-05,
 > after the hybrid key exchange was seen on the real Pi 4 and the question was whether cancho-ssh has a client: it
 > has not ([`design.md`](design.md) section 10, "No client"). Claims are marked **[measured]** (run, with the command),
 > **[read]** (from a source named beside it), **[choice]** (a decision of this design, which a person may overturn) or
@@ -271,7 +271,7 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
 | 1 | The layout's 128 bytes and four places; `kex`'s five functions made public; the new refusal codes. The server unchanged in behaviour | `src/slot.cho`, `kex.cho`, `wire.cho` | the whole gate as it is, mutants included: the server's 34 still caught |
 | 2 | The exchange: identification, `KEXINIT`, the share and the reply, the host key's question, `NEWKEYS`, both ciphers, strict key exchange | `src/kex_client.cho`, `src/client.cho` | `tests` with a recorded OpenSSH exchange; the lying server's exchange cases. **Built**: below |
 | 3 | The login and one `exec` session with exit status and standard error | `src/auth_client.cho`, `src/channel_client.cho`, `examples/ssh` | `interop` against the four servers; the lying server's other cases. **Built**: below |
-| 4 | Re-keying both ways; `shell` and `pty-req`; the setting | | 6,000 lines across re-keys each way; `require` against a server without the hybrid |
+| 4 | Re-keying both ways; `shell` and `pty-req`; the setting | `src/client.cho`, `src/channel_client.cho`, `examples/ssh` | 6,000 lines across re-keys each way; `require` against a server without the hybrid. **Built**: below |
 | 5 | The bare build and its run under qemu; the mutants | `tests/probes/`, `scripts/` | stages `bare` and `run`; every client mutant caught |
 | 6 | cancho-os's program, from its own design (section 9) | cancho-os | its own suite, in QEMU, then the board |
 
@@ -366,6 +366,93 @@ section 9) **[measured there]**. So about 1 ms a login on that machine is the ex
   than 50), so that it is seen to reach the session's code and not only its first test.
 - Thirteen mutants of slice 3's checks, each caught, and the nine of slice 2 still caught (`scripts/mutants.py`, the
   names that begin `client:` and `example:`).
+
+**Slice 4, as designed** **[choice]**, before code:
+
+- **When the client starts a re-key.** Every packet either way adds its length on the wire to `i_since_kex`
+  (client only: the server's place stays zero). At 1 GiB, or at the host's limit (`rekey_after(ints, bytes, n)`, at
+  least 16 KiB, for a host that wants OpenSSH's `RekeyLimit`, and for the tests), and only in `phase_open`, the client
+  sends its `KEXINIT`; NEWKEYS sets the count back to 0. **2^31 packets is never the one reached**: a packet on the
+  wire is at least 32 bytes under either cipher (16 of it the tag), so 1 GiB is at most 2^25 packets; the packet
+  count needs no place. Strict key exchange or not, a sequence number cannot wrap first.
+- **What waits while its `KEXINIT` is out** (RFC 4253 section 7.1 **[read]**: after a side sends `KEXINIT`, until it
+  sends `NEWKEYS`, it sends only messages 1 to 49, and not the service ones). The server may go on sending what it
+  sent before it saw this side's `KEXINIT`, and the client still reads it all (data, `exit-status`, `EOF`), but the
+  answers it owes wait: a `CHANNEL_FAILURE` and a `REQUEST_FAILURE` are counted, at most 64 of each (more is
+  `ssh-output-full`: no room to keep the answers), a `CHANNEL_CLOSE` is answered after, and the window, `exec` and
+  `EOF` wait as they already do while an exchange runs (`can_send`, `open_to_send`). After NEWKEYS, in this order:
+  the answers owed, the window, `exec` or `shell`, `EOF`, then the `CLOSE` owed and the end. `UNIMPLEMENTED` and
+  `DISCONNECT` are messages 3 and 1 and go at once.
+- **`shell`** (`ssh.shell(ints, bytes)`): the session's request is `shell` and not `exec`; a command and a shell, or
+  either twice, is `ssh-bad-start`. **`pty-req`** (`ssh.terminal(ints, bytes, name, columns, rows)`): the name is 1 to
+  32 bytes of printable ASCII, the size 1 to 65,535 each way, else `ssh-bad-start`; it goes before `exec` or
+  `shell`, wanting a reply, with no pixel size and no terminal modes (the one byte `TTY_OP_END`). Its answer comes
+  first, since a server answers a channel's requests in order (RFC 4254 section 5.4) **[read]**: a refusal is
+  `ssh-channel-refused`, as section 6 says. No `window-change`: nothing in this package's hosts changes size.
+- **Where it is kept**, in what the client does not use of the fixed part **[read]** (`slot.cho`): the terminal's name
+  in the server's `b_auth_key` (720, 32 bytes, NUL after the name when shorter), and four counters in the 16 bytes
+  after the command (1,008): the `CHANNEL_FAILURE`s owed, the `REQUEST_FAILURE`s owed, how many exchanges have ended
+  (`exchanges(ints, bytes)`, for a host to show and for the tests to see a re-key happened), and the host's limit
+  (0: 1 GiB). Columns and rows in the server's `i_columns` and `i_rows`. Five flags more. The layout does not grow:
+  `ints_len()` 388, `fixed_len()` 1,152.
+- **`examples/ssh`**: `--shell` (the session's input from `--input`, as for a command), `--terminal NAME` with
+  `--size COLUMNSxROWS` (80x24 when not said), `--rekey BYTES`, and the number of exchanges on standard error when
+  it is more than one.
+- **Shown by**: `client_interop.py`, for each server: 6,000 lines through `cat` with `--rekey 16384` (each way: the
+  lines go and come back), a re-key seen in the count; a shell given `echo` and `exit 3`; `tty` and `$TERM` and the
+  size under `--terminal`. `client_hostile.py`: a server that sends a channel request, a global request, data and
+  `CLOSE` between this side's `KEXINIT` and its own, and checks that nothing but messages 1 to 49 came in that time;
+  `pty-req` and `shell` refused; the answers in the wrong order (**corrected** below: an answer too many). A mutant
+  for each rule above.
+
+**Slice 4, as built** **[measured]**, with the compiler of `cancho.toml`'s pin:
+
+- `src/client.cho` at 738 lines (`shell`, `terminal`, `rekey_after`, `exchanges`, and `rekey_due`, called after every
+  packet and every `write`), `src/channel_client.cho` at 412 (`held`, the answers owed and `pay`, `pty-req`, `shell`,
+  the CLOSE owed), `src/slot.cho` at 840 (the places above, `count_for_rekey`), `src/channel.cho`'s `open_to_send` one
+  condition longer, and `examples/ssh` at 641. The layout is as designed: `ints_len()` 388, `fixed_len()` 1,152.
+- **`require` against a server without the hybrid** was already shown, by slice 2's rows (Dropbear here; the lying
+  server's "no hybrid, and the client requires it"), and is not shown again.
+- `scripts/client_interop.py`: 66 checks here, 10 s with the build. With each of the three servers here: 6,000 lines
+  through `cat` under `--rekey 16384` (11 to 15 exchanges, the lines back byte for byte), 2.7 MB of output alone
+  under 64 KiB and 700 KB of input alone under 32 KiB (each way counts on its own), a shell given `echo` and `exit 3`,
+  and `test -t 0`, `$TERM` and `stty size` under `--terminal xterm-256color --size 100x30` (a terminal, the name,
+  `30 100`, with the terminal's `\r\n`), and `cat` under a terminal given `typed\npartial`, which must end. **Two
+  things CI's container showed** **[measured]**: its `tty` (Ubuntu 26.04's) writes no newline after the name, so the
+  check asks `test -t 0`; and Dropbear 2025.89 closes a terminal when the channel's `EOF` comes (its pty's channel is
+  no longer two-way, `bidir_fd` 0 where 2022.83 had 1, so the `EOF` closes the master, not half of it): the client's
+  `EOF`, sent at once when there is no input, came before the command had made the terminal its own, and the command
+  failed ("ioctl(TIOCSCTTY): Input/output error", "/dev/pts/0: No such file or directory"). **Corrected:** that was
+  first taken for the container's pseudo-terminals, and a `/dev/pts` of the namespace's own did not change it. Under
+  a terminal `examples/ssh` now ends its input as a person at one does, with Ctrl-D sent as data (twice when the
+  input does not end a line), and sends no channel `EOF`; the lying server takes a Ctrl-D at a line's start as the
+  end and an `EOF` under a terminal as a fault. And re-keys the server starts, under its own limit of 16 KiB: asyncssh 13 exchanges;
+  **paramiko starts one and no more** under its `REKEY_BYTES`, so that check asks for one; Dropbear's limit is fixed
+  when it is built; OpenSSH's `RekeyLimit` in CI.
+- **A re-key is not at the limit, but after it and what was on its way** **[measured]**: the server goes on sending
+  until it reads this side's KEXINIT, up to the window this side offered (1 MiB). 2.7 MB of output under a limit of
+  128 KiB was 9 exchanges, not 20; the check asks for three under 64 KiB. The limit says when the client asks, which is
+  what OpenSSH's `RekeyLimit` says too.
+- `scripts/client_hostile.py`: 71 cases, 11 of them slice 4's. The lying server answers a re-key the client starts
+  (`Liar.client_rekey`) and, in the time between the client's KEXINIT and its own, takes nothing but the exchange's
+  messages, so a client that sends anything else then is caught. Before its own KEXINIT it sends a channel request and
+  a global request that want answers and channel data, and the answers come after NEWKEYS, `CHANNEL_FAILURE` then
+  `REQUEST_FAILURE`; or it sends `EOF` and `CLOSE`, and the client's CLOSE comes after NEWKEYS. Under each cipher and
+  each exchange. A terminal (its name, size, no pixels, the modes the one byte `TTY_OP_END`), a shell, a shell under a
+  terminal, `pty-req` refused, `shell` refused (`ssh-channel-refused`), and an answer more than was asked for
+  (`ssh-unexpected-message`). **Corrected:** the design said "the answers in the wrong order"; an answer names no
+  request, so a server that answers out of order cannot be told from one that answered in order, and the case is an
+  answer too many.
+- `tests/client_test.cho`: 12 tests. The new one: `shell`, `terminal` and `rekey_after` refuse a shell with a command,
+  either twice, a terminal's name empty, of 33 bytes, with a space or a control byte, a size of 0 or 65,536, a
+  terminal twice, and a limit under 16 KiB or over 1 GiB, each with `ssh-bad-start`, before anything is sent.
+  **The test of generated messages was wrong, and slice 4 showed it**: it put connections in the session by hand
+  without clearing the flag that says this side's KEXINIT is out, which NEWKEYS clears. That flag meant nothing once
+  the exchange was idle; now it means "held", `exec` never went, and no generated data reached the host (0 of the 30
+  it asks for). It clears the flag as NEWKEYS does, and holds a third of the open sessions on purpose (at least 300),
+  so the generated messages reach the held code too; none traps.
+- Twelve mutants of slice 4's rules, each caught, and the twenty-two of slices 2 and 3 still caught (one of them,
+  "exec is sent before the channel is confirmed", written again: its line has `held` in it now).
 
 About 1,200 lines of cancho for slices 1 to 4, by the server's measure (its `kex.cho`, `auth.cho`, `channel.cho` and
 `server.cho` are 1,543 lines **[measured]**, `wc -l src/*.cho` at `6357f22`), and less, since the client has fewer
