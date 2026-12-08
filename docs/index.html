@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>cancho-ssh: SSH that owns nothing</title>
-<meta name="description" content="An SSH server and client in cancho that own no socket, clock, file or heap. Post-quantum hybrid key exchange, judged against OpenSSH, Dropbear, asyncssh and paramiko. The only way into cancho-os. Unreviewed research.">
-<meta property="og:title" content="cancho-ssh: SSH that owns nothing">
+<title>cancho-ssh: SSH for agents and machines first</title>
+<meta name="description" content="SSH for software agents and machines first, people second: a server and client in cancho that own no socket, clock, file or heap and ask their host at every decision. Post-quantum hybrid key exchange, judged against OpenSSH, Dropbear, asyncssh and paramiko. The only way into cancho-os. Unreviewed research.">
+<meta property="og:title" content="cancho-ssh: SSH for agents and machines first">
 <meta property="og:description" content="Bytes in, bytes out: an SSH server and client that run on Linux and with no system under them. Unreviewed research.">
 <meta property="og:type" content="website">
 <meta name="color-scheme" content="light dark">
@@ -141,17 +141,17 @@ ul.why span { color: var(--muted); font-size: .95rem; }
 <a class="skip" href="#main">Skip to content</a>
 <header class="top"><div class="wrap">
   <a class="brand" href="#top">cancho-ssh</a>
-  <nav aria-label="Sections"><a href="#shape">Shape</a><a class="opt" href="#speaks">Protocol</a><a class="opt" href="#judged">Judged</a><a class="opt" href="#where">Where</a><a class="opt" href="#openssh">vs OpenSSH</a><a href="#status">Status</a><a href="https://github.com/alpibrusl/cancho-ssh">GitHub</a></nav>
+  <nav aria-label="Sections"><a href="#agents">For agents</a><a href="#shape">Shape</a><a class="opt" href="#speaks">Protocol</a><a class="opt" href="#judged">Judged</a><a class="opt" href="#where">Where</a><a class="opt" href="#openssh">vs OpenSSH</a><a href="#status">Status</a><a href="https://github.com/alpibrusl/cancho-ssh">GitHub</a></nav>
 </div></header>
 <main id="main"><div class="wrap">
 
 <section class="hero" style="padding-top:3.5rem">
   <div>
     <p class="badge"><i></i>Research &middot; unreviewed &middot; for a network you trust</p>
-    <h1>SSH that owns nothing: bytes in, bytes out.</h1>
-    <p class="lead">A server and a client written in cancho. No socket, no clock, no file, no heap: the host hands it the bytes that arrived and sends the bytes it gives back.</p>
-    <p class="sub">That is why the same files serve a login on Linux and are the only way into <a href="https://alpibrusl.github.io/cancho-os/">cancho-os</a>, a kernel with nothing under it, on a real Raspberry Pi 4. The key exchange is post-quantum hybrid by default.</p>
-    <div class="cta"><a class="btn primary" href="#shape">How it is used</a><a class="btn ghost" href="#judged">How it is checked</a><a class="btn ghost" href="https://github.com/alpibrusl/cancho-ssh">Source</a></div>
+    <h1>SSH for agents and machines first, people second.</h1>
+    <p class="lead">A server and a client written in cancho, for programs that log in and are logged into with no person at a terminal. They own no socket, clock, file or heap, and they ask the program around them at every decision: which host to trust, which key may log in, what a session runs.</p>
+    <p class="sub">That program is a kernel&rsquo;s shell, an agent&rsquo;s harness or another machine. The same files serve a login on Linux, log a person in with OpenSSH&rsquo;s <code>ssh</code>, and are the only way into <a href="https://alpibrusl.github.io/cancho-os/">cancho-os</a>, a kernel with nothing under it, on a real Raspberry Pi 4. The key exchange is post-quantum hybrid by default.</p>
+    <div class="cta"><a class="btn primary" href="#agents">For agents</a><a class="btn ghost" href="#shape">How it is used</a><a class="btn ghost" href="#judged">How it is checked</a><a class="btn ghost" href="https://github.com/alpibrusl/cancho-ssh">Source</a></div>
   </div>
   <div class="term" role="img" aria-label="Building the example server, starting it, and logging in to it with OpenSSH"><div class="bar"><i></i><i></i><i></i></div>
 <pre>$ cancho build                      <span class="c"># builds examples/sshd into build/sshd</span>
@@ -173,6 +173,26 @@ you</pre></div>
   <div><b>68 / 68</b><span>mutants caught: each check taken out of the package, and a test fails</span></div>
   <div><b>0</b><span>sockets, files, clocks or heap it owns; the host lends two slices of state</span></div>
 </div>
+
+<section id="agents">
+  <h2>For agents</h2>
+  <p class="sub">Three things a login made by software needs, each with where it is measured, built or designed.</p>
+  <ul class="why">
+    <li><b>What post-quantum costs, measured</b><span>The hybrid exchange, the default, costs the server about 0.3 ms more a login than X25519 alone (1.40 to 1.45 against 1.15 ms of CPU on an x86-64 machine). ChaCha20-Poly1305 moves 68 to 79 MB a CPU-second; AES-256-GCM, software everywhere, 23. The client&rsquo;s order decides, so an agent should list ChaCha20 first. Constant time is by construction where this code touches secrets, not by measurement. <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/design.md">design.md</a>, sections 9 and 10; <code>scripts/bench.py</code>.</span></li>
+    <li><b>An Ed25519 identity should not live long</b><span>Only the key exchange is post-quantum: a quantum computer would break Ed25519, and ML-DSA is in neither cancho nor SSH&rsquo;s protocol yet. So credentials should be short-lived. The client logs in with an OpenSSH user certificate, can leave the signing to its host so that it never holds the key, and binds the login to the server (<a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/client.md">client.md</a>, slice 7); <code>ssh_cert</code> makes certificates byte for byte as <code>ssh-keygen -s</code> (<a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/certificates.md">certificates.md</a>). cancho-os gives each run a key of its own under a certificate the board signs (<a href="https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-certificates.md">designed, being built</a>).</span></li>
+    <li><b>What a model is told is not what the connection may do</b><span>There is no configuration a prompt could talk into anything: the package asks its host (<code>want_host_key</code>, <code>want_auth</code>) and the host answers in code. In cancho-os the trusted hosts come only from <code>KNOWN.TXT</code>, written once a person has compared a fingerprint; a line that names its own trusted key is refused; the user key is input, never a word or a file; an agent&rsquo;s key is refused until a grant names the host; every connection is a line of a chained record (<a href="https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md">ssh-client.md</a>).</span></li>
+  </ul>
+  <div class="fitwrap" tabindex="0"><table class="fit bench">
+    <thead><tr><th>Measured 2026-12-08, two runs</th><th class="num">x86-64, server CPU</th><th class="num">AArch64 under qemu, client&rsquo;s clock</th></tr></thead>
+    <tbody>
+      <tr><th>A login, <code>curve25519-sha256</code></th><td class="num">1.15 ms</td><td class="num">63&ndash;66 ms</td></tr>
+      <tr><th>A login, <code>mlkem768x25519-sha256</code></th><td class="num">1.40&ndash;1.45 ms</td><td class="num">63&ndash;73 ms</td></tr>
+      <tr><th>ChaCha20-Poly1305</th><td class="num">68&ndash;79 MB a CPU-second</td><td class="num">3.9&ndash;4.2 MB/s each way</td></tr>
+      <tr><th>AES-256-GCM (software)</th><td class="num">23 MB a CPU-second</td><td class="num">1.6 MB/s each way</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note">Under qemu the AArch64 code is emulated on the same machine: the column compares the bare object with itself, not with a board, where neither was measured. The client is asyncssh, one connection at a time.</p>
+</section>
 
 <section id="shape">
   <h2>The shape: the host keeps every decision</h2>
@@ -236,7 +256,7 @@ ssh.feed(ints, bytes, received);                               <span class="c">/
   <div class="cols">
     <div><h3>Linux</h3><ul><li><code>examples/sshd</code> over cancho's sockets, with a five-command shell: a test host</li><li><code>examples/ssh</code>, the client, with <code>known_hosts</code></li></ul></div>
     <div><h3>No system at all</h3><ul><li>Built for <code>aarch64-none-elf</code>: the object calls its drivers and nothing of a libc</li><li>Run under qemu as a process, server and client, against the real servers</li></ul></div>
-    <div><h3>cancho-os</h3><ul><li>The kernel's only way in, booted in QEMU on every change</li><li>On one real Raspberry Pi 4: OpenSSH 10 logged in by the hybrid (2026-12-05, one session)</li><li>Logging in from the board: designed, first slice built</li></ul></div>
+    <div><h3>cancho-os</h3><ul><li>The kernel's only way in, booted in QEMU on every change</li><li>On one real Raspberry Pi 4: OpenSSH 10 logged in by the hybrid (2026-12-05, one session)</li><li>Logging in from the board: <code>known</code> keeps hosts&rsquo; keys, and <code>ssh</code> runs a command on a trusted host, in QEMU; grants for agents not yet</li></ul></div>
   </div>
 </section>
 
@@ -263,7 +283,7 @@ ssh.feed(ints, bytes, received);                               <span class="c">/
     <li><strong>Research, unreviewed.</strong> Nobody but its author has read it. It should not guard anything yet.</li>
     <li>Signatures are Ed25519: only the key exchange is post-quantum.</li>
     <li>Constant time is by construction where it touches secrets, not by measurement.</li>
-    <li>AES-GCM is a software path everywhere, and its speed is not measured.</li>
+    <li>AES-GCM is a software path everywhere: about three times slower than ChaCha20 (measured, <a href="#agents">above</a>).</li>
     <li>Not run on macOS; on a Raspberry Pi only inside cancho-os, one board.</li>
     <li>What was decided and measured: <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/design.md"><code>design.md</code></a> (the server), <a href="https://github.com/alpibrusl/cancho-ssh/blob/main/docs/client.md"><code>client.md</code></a> (the client).</li>
   </ul>

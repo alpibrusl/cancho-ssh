@@ -1,9 +1,13 @@
 # cancho-ssh
 
-An SSH server written in [cancho](https://github.com/alpibrusl/cancho) that owns no socket, no clock, no file and
-no heap: it is given bytes and gives bytes back. The same eight files serve a login on Linux and macOS, and build for
-a machine with nothing under them (`--target aarch64-none-elf`), which is what
-[cancho-os](https://github.com/alpibrusl/cancho-os) needs to put its shell on the network.
+SSH for software agents and machines first, people second. A server and a client written in
+[cancho](https://github.com/alpibrusl/cancho) that own no socket, no clock, no file and no heap: they are given bytes
+and give bytes back, and every decision a login involves (which host key to trust, which user key may log in, what a
+session runs) is asked of the program around them. That program is meant to be a kernel's shell, an agent's harness or
+another machine, which logs in and is logged into without a person at a terminal: the first is
+[cancho-os](https://github.com/alpibrusl/cancho-os), whose only way in this is, and which logs in elsewhere with it.
+The same files serve a login on Linux and build for a machine with nothing under them (`--target aarch64-none-elf`).
+A person can use it with OpenSSH's `ssh`, as below.
 
 ```
 $ cancho build                      # builds examples/sshd into build/sshd
@@ -29,6 +33,33 @@ one board, one session). It has not been reviewed, has not been run on macOS (th
 and should not guard anything yet. [`docs/design.md`](docs/design.md) says what was decided, what was measured and
 what is not done.
 
+## For agents
+
+Three things an agent's login needs, and where each is:
+
+- **What post-quantum costs, measured.** The hybrid exchange (`mlkem768x25519-sha256`, the default) costs the server
+  about 0.3 ms more a login than X25519 alone: 1.40 to 1.45 against 1.15 ms of CPU, and 120 to 127 against 143 to 146
+  logins a second for one Python client, on an x86-64 machine in two runs. ChaCha20-Poly1305 moves 68 to 79 MB a
+  CPU-second; AES-256-GCM, a software path everywhere, 23; the client's order decides, so an agent should list ChaCha20 first, as OpenSSH does.
+  Under qemu, as AArch64, the bare object's AES-GCM is 2.4 to 2.7 times slower than its ChaCha20 as well. The script
+  is `scripts/bench.py`; the numbers and their machine are in [`docs/design.md`](docs/design.md) section 9. Constant
+  time is by construction where this code touches secrets, and not measured (section 10).
+- **A machine's identity is Ed25519, which a quantum computer would break: so it should not live long.** Only the key
+  exchange is hybrid; ML-DSA is in neither cancho nor SSH's protocol yet. What is built against that is short-lived
+  credentials: the client logs in with an OpenSSH user certificate, can leave the signing to its host so that it never
+  holds the key, and binds the login to the server (`publickey-hostbound`) ([`docs/client.md`](docs/client.md), slice
+  7); `ssh_cert` makes and checks certificates byte for byte as `ssh-keygen -s`
+  ([`docs/certificates.md`](docs/certificates.md)). cancho-os's design gives each run a key of its own under a
+  certificate the board signs, so that no agent holds a key at all
+  ([`ssh-certificates.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-certificates.md): decided, being
+  built).
+- **What a model is told is not what the connection may do.** The package has no configuration a prompt could talk
+  into anything: it asks its host at each decision (`want_host_key`, `want_auth`) and the host answers in code. In
+  cancho-os the hosts the board trusts come only from `KNOWN.TXT`, written by `known` once a person has compared a
+  fingerprint; a line that names its own trusted key is refused; the user key is input, never a word of the line or a
+  file; an agent's key is refused until a grant names the host; and every connection is a line of a chained record
+  ([`ssh-client.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md)).
+
 ## What it speaks
 
 One algorithm of each kind, a second cipher and a second key exchange, all of them already in cancho's standard library:
@@ -47,8 +78,9 @@ no forwarding, no SFTP. A client that shares no algorithm is refused and told wh
 with a terminal if asked, and re-keys, on the bare target too. It can present an OpenSSH user certificate, leave the
 signing to its host, which then never lends it the key, and bind the login to the server (`publickey-hostbound`,
 slice 7). [`docs/certificates.md`](docs/certificates.md): `ssh_cert` reads, checks and makes Ed25519
-certificates, byte for byte what `ssh-keygen -s` writes. cancho-os's program around the client is designed
-([`ssh-client.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md)) and its first slice built.
+certificates, byte for byte what `ssh-keygen -s` writes. cancho-os's program around the client
+([`ssh-client.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md)) asks and keeps hosts' keys
+(`known`), and runs a command on a host it trusts (`ssh`), in QEMU; agents' grants are not built.
 
 ## Using it
 
