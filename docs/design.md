@@ -313,6 +313,37 @@ the compiler and its library moved, this package's login did not.)* 10.6 MB
 in and 10.1 MB out through a shell without a terminal cost 190 ms: about **100 MB/s** of ChaCha20-Poly1305, in place.
 Not measured on a Raspberry Pi.
 
+**Both exchanges and both ciphers, side by side** (2026-12-08, `scripts/bench.py`, the same Xeon, 4 cores; cancho at
+`d826520a` with its default backend, LLVM, not the pin; asyncssh 2.24.2 as the client, one connection at a time; two
+runs). A login is a connection, the exchange, an Ed25519 login and `echo`; the bytes are lines of `echo` and 200
+characters through a shell without a terminal, sent back by it, so each byte is decrypted and encrypted once:
+
+| `examples/sshd`, x86-64 | server CPU | one client's wall clock |
+|---|---|---|
+| a login, `curve25519-sha256` | 1.15 ms, 1.15 ms | 143, 146 a second |
+| a login, `mlkem768x25519-sha256` | 1.40 ms, 1.45 ms | 127, 120 a second |
+| 20 MB each way, `chacha20-poly1305@openssh.com` | 500, 580 ms: 79, 68 MB a CPU-second | 36, 32 MB/s |
+| 20 MB each way, `aes256-gcm@openssh.com` | 1,710, 1,700 ms: 23 MB a CPU-second | 11 MB/s |
+
+The hybrid costs about 0.3 ms more of the server a login (the ML-KEM encapsulation and the larger hashes). The wall
+clock is mostly asyncssh's, in Python: it is what one client gets, not what the server could serve. ChaCha20 here is
+68 to 79 MB a CPU-second, not the 100 above: those lines were shorter, and the measure counted bytes differently, so
+the two are not one series. **AES-256-GCM is about three times slower than ChaCha20**; the client's order decides which is
+used (section 3), so a client of this server should list ChaCha20 first, as OpenSSH does.
+
+The same under qemu: `tests/probes/bare.cho` with `board.c`, built for `aarch64-none-elf` as a kernel links it, run by
+`qemu-aarch64` on the same machine, one board a connection (it serves one and ends):
+
+| bare object, AArch64 under qemu | board CPU | the client's clock |
+|---|---|---|
+| a login, `curve25519-sha256` (median of 10) | 77, 70 ms with the emulator's start | 63, 66 ms |
+| a login, `mlkem768x25519-sha256` (median of 10) | 87, 73 ms with the emulator's start | 73, 63 ms |
+| 2 MB each way, ChaCha20-Poly1305 | 455, 513 ms | 4.2, 3.9 MB/s |
+| 2 MB each way, AES-256-GCM | 1,292, 1,218 ms | 1.6, 1.6 MB/s |
+
+Under emulation the two exchanges differ by less than ten logins' noise; AES-GCM is 2.4 to 2.7 times slower than
+ChaCha20, as on x86-64. These are the emulator's speeds, not a board's: on one, neither was measured.
+
 **The tests fail when the code is wrong, once one was added.** `scripts/mutants.py`, each mutant the package with
 one check taken out, and for each the stage that must then fail. At first, of 25, **24 were caught and one
 survived**: with the server's own order of ciphers deciding instead of the client's, every check passed, because no
@@ -343,8 +374,8 @@ unchanged.
   there under qemu (slice 5). It has no terminal of its own in raw mode (cancho has no call for one). *(Corrected:
   this said slice 5 was not built; it was merged on 2026-12-07.)*
 - **AES-GCM is slower than it could be.** It is the bitsliced software path everywhere, also on a machine whose CPU
-  has AES instructions, because the path that would use them does not build for the bare target (section 3). Its
-  speed was not measured.
+  has AES instructions, because the path that would use them does not build for the bare target (section 3). It is
+  about three times slower than ChaCha20-Poly1305 (section 9). *(Corrected: this said its speed was not measured.)*
 - **The login is not post-quantum.** Only the key exchange is hybrid (section 3). Ed25519 signs the host and the
   user; ML-DSA is not in cancho, nor in OpenSSH's protocol yet.
 - **No server-initiated re-key**, no passwords, no second channel, no SFTP, no forwarding, no banner, no extension
