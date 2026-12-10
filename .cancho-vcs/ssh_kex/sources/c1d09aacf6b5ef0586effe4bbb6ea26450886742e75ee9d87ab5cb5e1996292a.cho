@@ -105,12 +105,13 @@ fn cipher_of[&l](names: &l [byte]) -> [] int {
 }
 
 // Never chosen: both ciphers have a tag of their own, and the MAC negotiated beside it is not used (OpenSSH's
-// PROTOCOL.chacha20poly1305). A name is offered because some clients refuse a server that offers none.
+// PROTOCOL.chacha20poly1305). Names are offered because some clients refuse a server that offers none; the
+// encrypt-then-MAC ones, so that an auditor (ssh-audit) does not take an unused name for an encrypt-and-MAC one.
 fn mac_name() -> [] &static [byte] {
-    return "hmac-sha2-256";
+    return "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com";
 }
 
-// This server's KEXINIT payload, for the cookie in `bytes`, into `out` (at least 320 bytes); answers its length.
+// This server's KEXINIT payload, for the cookie in `bytes`, into `out` (at least 512 bytes: it is 404); answers its length.
 // It is built again for the exchange hash rather than kept.
 fn our_kexinit[&b, &o](bytes: &b [byte], out: &!o [byte]) -> [] int {
     var at = wire.put_byte(out, 0, wire.msg_kexinit());
@@ -134,7 +135,7 @@ pub fn send_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     var sent = 0;
     cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_cookie()..slot.b_cookie() + 16]);
     region r {
-        let mine = alloc_slice[r](320, byte_of(0));
+        let mine = alloc_slice[r](512, byte_of(0));
         let n = our_kexinit(bytes, mine);
         sent = slot.queue_packet(ints, bytes, mine[0..n]);
     }
@@ -250,7 +251,7 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     hash_string(st, identification());
     hash_string(st, bytes[at..at + n]);
     region r {
-        let mine = alloc_slice[r](320, byte_of(0));
+        let mine = alloc_slice[r](512, byte_of(0));
         let m = our_kexinit(bytes, mine);
         hash_string(st, mine[0..m]);
     }

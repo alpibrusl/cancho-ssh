@@ -97,8 +97,11 @@ hardware generator. **A host that passes a constant has no security at all**, an
 | channels | one `session` at a time: `pty-req`, `shell`, `exec`, `window-change` | forwarding, agents, subsystems (SFTP), X11 |
 
 **[choice]** One of each, two ciphers, and since cancho's `docs/mlkem.md` two key exchanges. OpenSSH has offered the first of each since 6.5 (2014), and a second
-algorithm is a second thing to get wrong. A client that shares none is refused with `ssh-no-common-algorithm`. A MAC
-name (`hmac-sha2-256`) is in KEXINIT and is never used: both ciphers carry their own tag.
+algorithm is a second thing to get wrong. A client that shares none is refused with `ssh-no-common-algorithm`. MAC
+names are in KEXINIT and are never used: both ciphers carry their own tag. They are the encrypt-then-MAC ones
+(`hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`), server and client, so that an auditor such as
+ssh-audit does not warn of encrypt-and-MAC for a name nothing uses **[measured]** (2026-12-10: the gate's `interop`,
+and `scripts/record.py` again against OpenSSH, Dropbear, asyncssh and paramiko, every one agreed with these alone).
 
 **The hybrid key exchange.** `mlkem768x25519-sha256` is ML-KEM-768 (`std.mlkem`, FIPS 203) and X25519 together,
 as OpenSSH has had it since 9.9 and prefers it since 10.0 **[read]** (its `kexmlkem768x25519.c`): the client sends
