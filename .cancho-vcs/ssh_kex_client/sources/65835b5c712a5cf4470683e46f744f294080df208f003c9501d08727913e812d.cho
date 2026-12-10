@@ -61,9 +61,10 @@ fn cipher_names() -> [] &static [byte] {
     return "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
 }
 
-// Never used: both ciphers carry their own tag. Listed because a server may refuse a list with nothing in common.
+// Never used: both ciphers carry their own tag. Listed because a server may refuse a list with nothing in common;
+// the encrypt-then-MAC names, as the server's (kex.cho).
 fn mac_names() -> [] &static [byte] {
-    return "hmac-sha2-256,hmac-sha2-512";
+    return "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com";
 }
 
 // The exchange `which` this side lists first among the server's `names`: 2 the hybrid, 1 `curve25519-sha256` by either
