@@ -35,9 +35,10 @@ fn certificate_name() -> [] &static [byte] {
     return "ssh-ed25519-cert-v01@openssh.com";
 }
 
-// The room a request needs, and the bytes it signs (slice 7: a certificate of `certificate_cap()` and the server's key).
+// The room a request needs, and the bytes it signs (slice 7: a certificate of `certificate_cap()` and the server's key;
+// slice d: the server's key may be a certificate of `host_certificate_cap()`).
 pub fn request_cap() -> [] int {
-    return 1360;
+    return 2336;
 }
 
 pub fn sign_cap() -> [] int {
@@ -68,9 +69,15 @@ fn request_body[&i, &b, &m](ints: &i [int], bytes: &b [byte], m: &!m [byte]) -> 
         p = wire.put_string(m, p, bytes[slot.b_host_public()..slot.b_host_public() + 32]);
     }
     if slot.has(ints, slot.f_hostbound()) {
-        p = wire.put_u32(m, p, 51);
-        p = wire.put_string(m, p, key_name());
-        p = wire.put_string(m, p, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]);
+        let hc = wire.u32_at(bytes, slot.b_peer_certificate_len());
+        if hc > 0 {
+            // A certificate host key is bound whole, as OpenSSH binds `kex->initial_hostkey`.
+            p = wire.put_string(m, p, bytes[slot.b_peer_certificate()..slot.b_peer_certificate() + hc]);
+        } else {
+            p = wire.put_u32(m, p, 51);
+            p = wire.put_string(m, p, key_name());
+            p = wire.put_string(m, p, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]);
+        }
     }
     return p;
 }

@@ -78,3 +78,12 @@ three seconds, among them:
 - bytes after the signature;
 - options out of order made;
 - another CA's certificate taken.
+
+## 5. Host certificates **[measured]**
+
+Since the client's slice d ([`client.md`](client.md) section 11) a server may send a host certificate as its key. The
+client takes it only if `read` does, and leaves `check` with `host()` to its host. `examples/ssh` calls it once for each
+CA a `@cert-authority` line trusts for the server's name. `scripts/client_interop.py` judges it against certificates
+`ssh-keygen -s -h` made, served by asyncssh and, in CI, by OpenSSH's `sshd`. Each of `check`'s refusals is reached
+there by a certificate made to reach it: another name, a window passed or not begun, another CA, and a user's
+certificate where a host's is asked.

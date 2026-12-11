@@ -43,7 +43,8 @@ ssh.sent(ints, bytes, send(ssh.pending(ints, bytes)));
 ssh.feed(ints, bytes, received);
 // ssh.wants(ints):
 //   want_input     read the network, feed
-//   want_host_key  is this the server I meant to reach?   ssh.host_key(ints, bytes); ssh.host_decide(ints, bytes, accept)
+//   want_host_key  is this the server I meant to reach?   ssh.host_key(ints, bytes) (and ssh.host_certificate, slice d);
+//                                                          ssh.host_decide(ints, bytes, accept)
 //   want_data      the server wrote, or its banner        ssh.received(ints, bytes), ssh.stream(ints); ssh.consume(ints, bytes, n)
 //   want_nothing   over: ssh.failure(ints), ssh.exit_status(ints)
 // and ssh.write(ints, bytes, input) / ssh.send_eof(ints, bytes) speak for the session.
@@ -63,7 +64,7 @@ ssh.feed(ints, bytes, received);
 | `wants` | the host | then |
 |---|---|---|
 | `want_input` | reads the network, calls `feed` | |
-| `want_host_key` | compares `host_key(ints, bytes)`, 32 bytes, with what it knows of that machine | `host_decide(ints, bytes, accept)` |
+| `want_host_key` | compares `host_key(ints, bytes)`, 32 bytes, with what it knows of that machine, and judges `host_certificate(ints, bytes)` when the server sent one (slice d) | `host_decide(ints, bytes, accept)` |
 | `want_data` | reads `received`, of `stream(ints)` 1 (output), 2 (errors) or 3 (the server's banner, section 5) | `consume(ints, bytes, n)` |
 | `want_nothing` | over: flush `pending`, close | `forget(ints, bytes)` |
 
@@ -532,7 +533,8 @@ login bound to the server it is made for. With a seed and no certificate, the cl
   is `ssh-ed25519`, by the key the certificate certifies (OpenSSH's `PROTOCOL.certkeys`).
 - **`want_signature()`**, without a seed, comes once, at SERVICE_ACCEPT, in place of the request. The host reads:
   - `to_sign(ints, bytes, out)`: the exact bytes RFC 4252 section 7 signs (the session identifier as a string, then
-    the request up to its signature), at most `sign_cap()` (1,400). It answers their length.
+    the request up to its signature), at most `sign_cap()` (1,396; 2,372 since slice d, whose bound host key may be a
+    certificate). It answers their length.
   - `session_id(ints, bytes)`, `host_key(ints, bytes)` and `exchange_signature(ints, bytes)`: the server's Ed25519
     signature over the session identifier, kept from the first exchange. These are `session-bind@openssh.com`'s
     three values: a host checks that the server it means signed this session before it signs for it
@@ -619,6 +621,47 @@ How it will be judged, written before the code:
   `signed_bytes`, and is caught there.
 - **The gate**: every stage passes here, OpenSSH's parts skipped as before.
 
+**Slice d: host certificates** (cancho-os's slice d, designed in its
+[`ssh-certificates.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-certificates.md) section 7.4, the
+client's half of it; decided there on 2026-12-11):
+
+- **Asked for, or not.** `start_hosts(..., hostcerts)` is `start_with` with one more word. With `hostcerts` the host key
+  algorithms are `ssh-ed25519-cert-v01@openssh.com,ssh-ed25519`, this side's order deciding; without, every byte is
+  `start_with`'s, and `start`, `start_with` and the recordings of `tests/recorded.cho` do not change.
+- **Read, not judged.** When a certificate was agreed, the reply's host key blob must be one `ssh_cert.read` takes (it
+  never traps on any bytes), at most `host_certificate_cap()` (1,024) bytes. The key it certifies must sign the exchange,
+  under the plain name `ssh-ed25519`, and the exchange hash takes the whole blob (K_S). A blob of the other kind than the
+  one agreed is `ssh-decode`. Whether the certificate is good (its CA, kind, principals, window, critical options) is
+  the host's, at `want_host_key`: `host_certificate(ints, bytes)` is the blob, `host_key` still the 32 bytes that
+  signed, and `ssh_cert.check(blob, f, ca, ssh_cert.host(), name, now)` is what a host calls.
+- **A re-key** must present the same key and, for a certificate, the same blob, or it is `ssh-host-key-refused`.
+  OpenSSH compares only the key; a server that renews its certificate mid-session is refused here. **[choice]**
+- **Bound to a certificate.** `publickey-hostbound-v00@openssh.com` binds the server's whole certificate blob, as
+  OpenSSH binds `kex->initial_hostkey` **[read: `sshconnect2.c`; to see against `sshd` in CI]**.
+- **The layout**: the fixed part grows from 2,244 to 3,272 bytes for both roles: the certificate's length (4) and
+  the certificate (1,024). Two flags: certificates asked for, and one agreed. `sign_cap()` grows by 976 bytes.
+- **`examples/ssh`** asks for a certificate when a `@cert-authority` line's patterns match the server's name, takes one
+  `ssh_cert.check` passes for one of those CAs (for `<address>`, at the clock's time), refuses outright a key, a
+  certified key or a CA a matching `@revoked` line names, and otherwise judges the certificate's key as a plain key, as
+  OpenSSH does. Its patterns are OpenSSH's `match_hostname`: `*`, `?`, letters without case, and `!` taking a name away.
+
+**Slice d, as built** **[measured]**, with the compiler of `cancho.toml`'s pin, on Linux x86-64:
+
+- **`scripts/client_hostile.py`**: eleven cases more, all passing. `minisshd.py` sends a certificate `ssh-keygen -s -h`
+  made of its key, and checks with its own code that a bound login names that blob. Honest: the hybrid,
+  curve25519-sha256, bound and signed by the host, across a re-key this side starts. Refused: a re-key by another
+  certificate of the same key (`ssh-host-key-refused`); a blob that does not parse, one longer than 1,024 bytes, a plain
+  key where a certificate was agreed and a certificate where a plain key was (`ssh-decode`); the exchange signed by
+  another key (`ssh-bad-host-signature`); a CA the known hosts file revokes.
+- **`scripts/client_interop.py`**, asyncssh 2.24.2 here (`server_host_certs`), and OpenSSH's `sshd` with
+  `HostCertificate` in CI: accepted by its CA, and under a pattern that names the port; refused, with no login asked,
+  for another name (`cert.principal`), a window passed (`cert.expired`) or not begun (`cert.not-yet`), another CA
+  (`cert.other-ca`), a user certificate (`cert.wrong-kind`), a CA a `!` pattern takes away, a revoked CA, a revoked
+  certified key; a certificate refused but whose key is listed goes on, judged by its key. With `--pq off` and
+  `require`, across re-keys, and bound with the host signing. Nineteen checks pass against asyncssh; OpenSSH's are CI's,
+  **[to see]** until its run.
+- **Mutants**: seven new (`scripts/mutants.py "slice d"`).
+
 ## 12. Decisions, taken
 
 The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as it was proposed:
@@ -629,7 +672,8 @@ The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as i
    (section 3). Slice 1 shows the server unchanged in behaviour with it.
 3. **The client re-keys on its own**, after 1 GiB either way or 2^31 packets, and answers a server's `KEXINIT` at any
    time (section 4).
-4. **`examples/ssh` reads OpenSSH's `known_hosts`**, plain lines with `ssh-ed25519` keys only. A hashed name
+4. **`examples/ssh` reads OpenSSH's `known_hosts`**, lines with `ssh-ed25519` keys only (and, since slice d, the
+   `@cert-authority` and `@revoked` markers and OpenSSH's patterns). A hashed name
    (`|1|...`, HMAC-SHA1) is refused with a message saying so, and a host that is not in the file is refused, never
    added on first sight: the example has no `--accept-new`.
 5. **cancho-os's program is built, as slice 6, after slices 1 to 5**, from a design of its own in cancho-os that
@@ -639,8 +683,8 @@ The owner, 2026-12-05: "follow your recommendations for the 5 points". Each as i
 
 ## 13. What this does not design
 
-Passwords and keyboard-interactive; more than one key or a key agent; RSA and ECDSA (host or user); OpenSSH's
-host certificates (a user certificate is slice 7; a host one is cancho-os's slice d); forwarding of ports, agents or X11; subsystems (SFTP), `scp`; compression; a second channel;
+Passwords and keyboard-interactive; more than one key or a key agent; RSA and ECDSA (host or user); a host
+certificate presented by `ssh_server` (the client reads one since slice d); forwarding of ports, agents or X11; subsystems (SFTP), `scp`; compression; a second channel;
 `server-sig-algs` (only needed for RSA; `ext-info` is read since slice 7, for `publickey-hostbound` alone); a terminal in raw mode on Linux or macOS (cancho's standard
 library has no call to set one **[measured]**: no `termios` or raw-mode function in `std/`); the login's signatures
 made post-quantum (Ed25519 still, as on the server, [`design.md`](design.md) section 10).

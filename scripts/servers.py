@@ -39,6 +39,9 @@ def ed25519_key(path):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519
     key = ed25519.Ed25519PrivateKey.generate()
+    # A certificate of an earlier key of this path is not this key's (asyncssh would load it beside the key).
+    if os.path.exists(path + "-cert.pub"):
+        os.remove(path + "-cert.pub")
     with open(path, "wb") as f:
         f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
     os.chmod(path, 0o600)
@@ -72,8 +75,12 @@ def wait_port(port, process, log, timeout=10):
 class Base:
     name = "?"
 
-    def __init__(self, workdir=None, user_public=None, banner=None, authorized_text=None, trusted_ca=None):
+    def __init__(self, workdir=None, user_public=None, banner=None, authorized_text=None, trusted_ca=None, host_cert=None):
         self.own_dir = workdir is None
+        # Slice d (cancho-os docs/ssh-certificates.md 7.4): a host certificate of the server's key, made by
+        # `ssh-keygen -s`: a dict with `ca` (the CA's private key file), `principals`, and optionally `validity` and
+        # `user` (a user certificate, presented as a host's).
+        self.host_cert = host_cert
         # Slice 7: the `authorized_keys` file's text as given (a `cert-authority` line), and OpenSSH's
         # `TrustedUserCAKeys` line.
         self.authorized_text = authorized_text
@@ -85,6 +92,18 @@ class Base:
         self.banner = banner
         self.user = pwd.getpwuid(os.geteuid()).pw_name
         self.logins = user_public is not None or authorized_text is not None or trusted_ca is not None
+
+    def sign_host(self, key):
+        """The host certificate `host_cert` asks for, of the key at `key`; the path of its `-cert.pub`, or None."""
+        if not self.host_cert:
+            return None
+        spec = self.host_cert
+        args = ["ssh-keygen", "-q", "-s", spec["ca"], "-I", "host:test", "-n", spec["principals"],
+                "-V", spec.get("validity", "-1m:+1h"), "-z", "9"]
+        if not spec.get("user"):
+            args.append("-h")
+        subprocess.run(args + [key + ".pub"], check=True, capture_output=True)
+        return key + "-cert.pub"
 
     def write_file(self, name, data):
         path = os.path.join(self.dir, self.name + "." + name)
@@ -192,6 +211,8 @@ class Python(Base):
             cmd += ["--banner", self.write_file("banner", self.banner)]
         if self.rekey:
             cmd += ["--rekey", str(self.rekey)]
+        if self.host_cert:
+            cmd += ["--host-cert", self.sign_host(key)]
         return self.start(cmd)
 
 
@@ -234,6 +255,8 @@ class Openssh(Base):
             lines.append("Ciphers " + self.ciphers)
         if self.rekey:
             lines.append("RekeyLimit %d" % self.rekey)
+        if self.host_cert:
+            lines.append("HostCertificate " + self.sign_host(key))
         if self.trusted_ca:
             lines.append("TrustedUserCAKeys " + self.write_file("trusted_ca", (self.trusted_ca + "\n").encode()))
         with open(config, "w") as f:

@@ -449,6 +449,13 @@ fn certifies[&c, &p](cert: &c [byte], public: &p [byte]) -> [] bool {
 // not empty, an OpenSSH certificate of `user_public` (at most `certificate_cap()`), presented in place of the key. With
 // either, `ext-info-c` is offered and the login is bound to the server when it says it can be.
 pub fn start_with[&i, &b, &s, &p, &c, &u, &e](ints: &!i [int], bytes: &!b [byte], user_seed: &s [byte], user_public: &p [byte], certificate: &c [byte], user: &u [byte], entropy: &e [byte], pq: int) -> [] int {
+    return start_hosts(ints, bytes, user_seed, user_public, certificate, user, entropy, pq, false);
+}
+
+// `start_with`, and slice d's choice (cancho-os docs/ssh-certificates.md 7.4): with `hostcerts` the server is asked for
+// a host certificate (`ssh-ed25519-cert-v01@openssh.com` before `ssh-ed25519`), and at `want_host_key` the host is
+// given it as `host_certificate` beside `host_key`. Without, every byte is `start_with`'s.
+pub fn start_hosts[&i, &b, &s, &p, &c, &u, &e](ints: &!i [int], bytes: &!b [byte], user_seed: &s [byte], user_public: &p [byte], certificate: &c [byte], user: &u [byte], entropy: &e [byte], pq: int, hostcerts: bool) -> [] int {
     if len(ints) < slot.ints_len() || len(bytes) < slot.bytes_len(slot.packet_min()) {
         return wire.bad_start();
     }
@@ -488,6 +495,9 @@ pub fn start_with[&i, &b, &s, &p, &c, &u, &e](ints: &!i [int], bytes: &!b [byte]
         wire.put_u32(bytes, slot.b_certificate_len(), len(certificate));
         copy_into(bytes[slot.b_certificate()..slot.b_certificate() + len(certificate)], certificate);
         slot.set_flag(ints, slot.f_certificate());
+    }
+    if hostcerts {
+        slot.set_flag(ints, slot.f_hostcerts());
     }
     copy_into(bytes[slot.b_host_public()..slot.b_host_public() + 32], user_public);
     copy_into(bytes[slot.b_generator()..slot.b_generator() + 32], entropy);
@@ -549,6 +559,19 @@ pub fn sent[&i, &b](ints: &!i [int], bytes: &!b [byte], n: int) -> [] int {
 // connection is with. All zero before the first reply.
 pub fn host_key[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
     return bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32];
+}
+
+// The server's host certificate, an `ssh-ed25519-cert-v01@openssh.com` blob whose key is `host_key`, when it sent one
+// (only after `start_hosts` with `hostcerts`); empty for a plain key. The client judged only its shape and that its key
+// signed: whether its CA, kind, principals and window are good is the host's to judge, with `ssh_cert.check` and
+// `ssh_cert.host()`. Kept from the first exchange; a re-key must present the same blob.
+pub fn host_certificate[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    let n = wire.u32_at(bytes, slot.b_peer_certificate_len());
+    return bytes[slot.b_peer_certificate()..slot.b_peer_certificate() + n];
+}
+
+pub fn host_certificate_cap() -> [] int {
+    return slot.host_certificate_cap();
 }
 
 // The host's answer to `want_host_key`: is this the server it meant to reach? A no ends the connection
