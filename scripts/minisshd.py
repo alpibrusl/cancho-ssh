@@ -33,8 +33,12 @@ class Liar:
     """One connection, served in a thread, telling the lies named in `lies`."""
 
     def __init__(self, lies=(), kex=HYBRID + "," + CURVE, ciphers=CHACHA + "," + GCM, host_keys="ssh-ed25519",
-                 strict=True, lines=0, banner=None, ca=None, hostbound=False):
+                 strict=True, lines=0, banner=None, ca=None, hostbound=False, host_cert=None, host_cert2=None):
         self.lies = set(lies)
+        # Slice d (cancho-os docs/ssh-certificates.md 7.4): `host_cert`, the blob of a host certificate of this server's
+        # key, sent as its host key; `host_cert2`, another certificate of the same key, for a re-key that changes it.
+        self.host_cert = host_cert
+        self.host_cert2 = host_cert2
         # Slice 7 (`docs/client.md` section 11): `ca`, the 32-byte key of a certificate authority whose user
         # certificates log in (and then only they do); `hostbound`, the EXT_INFO that names
         # `publickey-hostbound@openssh.com` sent after NEWKEYS, to a client that offered `ext-info-c`.
@@ -207,7 +211,17 @@ class Liar:
         if "ct_bit" in lie and hybrid:
             server_share = bytes([server_share[0] ^ 1]) + server_share[1:]
         host_blob = string(b"ssh-ed25519") + string(self.host_public)
+        if self.host_cert is not None:
+            host_blob = self.host_cert
+        if not first and "rekey_other_cert" in self.lies:
+            host_blob = self.host_cert2
         self.host_blob = host_blob
+        if "cert_garbage" in lie:
+            host_blob = string(CERT) + os.urandom(60)
+        if "cert_too_long" in lie:
+            host_blob = host_blob + bytes(1100)
+        if "cert_plain" in lie:
+            host_blob = string(b"ssh-ed25519") + string(self.host_public)
         if "host_key_rsa" in lie:
             host_blob = string(b"ssh-rsa") + string(b"\x01\x00\x01") + string(os.urandom(257))
         if "host_key_short" in lie:

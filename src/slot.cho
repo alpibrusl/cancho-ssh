@@ -438,6 +438,15 @@ pub fn f_ext_in_auth() -> [] int {
     return 536870912;
 }
 
+// Slice d's (cancho-os docs/ssh-certificates.md 7.4): the client offers host certificates; the exchange agreed on one.
+pub fn f_hostcerts() -> [] int {
+    return 1073741824;
+}
+
+pub fn f_host_cert() -> [] int {
+    return 2147483648;
+}
+
 // Was `ext-info-c` offered? With no seed or with a certificate, and never otherwise.
 pub fn offers_ext_info[&i](ints: &i [int]) -> [] bool {
     return has(ints, f_signer()) || has(ints, f_certificate());
@@ -601,8 +610,22 @@ pub fn certificate_cap() -> [] int {
     return 1024;
 }
 
-pub fn fixed_len() -> [] int {
+// Slice d's 1,028 bytes, zero on the server: the server's host certificate's length (four bytes, 0 for a plain key)
+// and the certificate, from the first exchange.
+pub fn b_peer_certificate_len() -> [] int {
     return 2244;
+}
+
+pub fn b_peer_certificate() -> [] int {
+    return 2248;
+}
+
+pub fn host_certificate_cap() -> [] int {
+    return 1024;
+}
+
+pub fn fixed_len() -> [] int {
+    return 3272;
 }
 
 // The smallest and largest packet a host may size the buffers for. The smallest holds a client's KEXINIT, which is

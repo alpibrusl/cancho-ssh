@@ -233,6 +233,7 @@ def main():
         except servers.Missing as e:
             print("skip %s's re-keys: %s is not installed" % (cls.name, e))
     certificates(run, told, work, user)
+    host_certificates(run, told, work, user, user_public)
     # A hashed known hosts file is said to be one, not passed over in silence.
     with servers.Asyncssh(work) as server:
         hashed = os.path.join(work, "hashed")
@@ -303,6 +304,81 @@ def certificates(run, told, work, user):
                 check("openssh's sshd is installed (CLIENT_NEED_SSHD=1)", False, str(e))
             else:
                 print("skip %s's certificates: %s is not installed" % (cls.name, e))
+
+
+def ca_key(work, name):
+    """A CA's key at `work/name` (made once by `ssh-keygen`); its private key's path and its `ssh-ed25519 <base64>`."""
+    path = os.path.join(work, name)
+    if not os.path.exists(path):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path], check=True)
+    with open(path + ".pub") as f:
+        words = f.read().split()
+    return path, words[0] + " " + words[1]
+
+
+def host_certificates(run, told, work, user, user_public):
+    """Slice d (cancho-os docs/ssh-certificates.md 7.4): a server presents a host certificate made by `ssh-keygen -s -h`,
+    and the client trusts it by a `@cert-authority` line of the known hosts file, with no line for the host's own key;
+    `@revoked` refuses the host's key, the certified key or the CA; a certificate not accepted is judged by its key as a
+    plain key. Against asyncssh's server (`server_host_certs`) and OpenSSH's `sshd` (`HostCertificate`)."""
+    import pwd
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    ca, ca_line = ca_key(work, "host_ca")
+    other_ca, other_line = ca_key(work, "other_host_ca")
+    good = {"ca": ca, "principals": "127.0.0.1"}
+    cases = [
+        ("a host certificate is accepted by its CA", good, "@cert-authority [127.0.0.1]:* {ca}\n", True, "host certificate accepted"),
+        ("a host certificate is accepted under a pattern that names the port", good, "@cert-authority 10.*,[127.0.0.1]:{port} {ca}\n", True, "host certificate accepted"),
+        ("a host certificate for another name is refused", {"ca": ca, "principals": "elsewhere.example"}, "@cert-authority * {ca}\n", False, "cert.principal"),
+        ("a host certificate whose window has passed is refused", dict(good, validity="20200101:20200102"), "@cert-authority * {ca}\n", False, "cert.expired"),
+        ("a host certificate whose window has not begun is refused", dict(good, validity="+1d:+2d"), "@cert-authority * {ca}\n", False, "cert.not-yet"),
+        ("a host certificate by another CA is refused", {"ca": other_ca, "principals": "127.0.0.1"}, "@cert-authority * {ca}\n", False, "cert.other-ca"),
+        ("a user certificate presented as a host's is refused", dict(good, user=True), "@cert-authority * {ca}\n", False, "cert.wrong-kind"),
+        ("a CA a ! pattern takes away from the host is not asked", good, "@cert-authority *,![127.0.0.1]:{port} {ca}\n", False, "not in the known hosts file"),
+        ("a revoked CA refuses its certificate outright", good, "@cert-authority * {ca}\n@revoked * {ca}\n{own}\n", False, "CA of the host certificate is revoked"),
+        ("a revoked certified key refuses its certificate outright", good, "@cert-authority * {ca}\n@revoked * {key}\n{own}\n", False, "key is revoked"),
+        ("a certificate refused is judged by its key, and a listed key goes on", {"ca": other_ca, "principals": "127.0.0.1"}, "@cert-authority * {ca}\n{own}\n", True, "judged by its key"),
+    ]
+    for cls in (servers.Asyncssh, servers.Openssh):
+        try:
+            for why, spec, text, ok, said in cases:
+                with cls(work, user_public=user_public, host_cert=spec) as server:
+                    known = os.path.join(work, "host_cert_known")
+                    with open(known, "w") as f:
+                        f.write(text.format(ca=ca_line, port=server.port, key=servers.key_line(server.host_public),
+                                            own="[127.0.0.1]:%d %s" % (server.port, servers.key_line(server.host_public))))
+                    if not server.logins:
+                        continue
+                    code, out, err = run(server, "offer", ["echo", "hello"], known=known)
+                    if ok:
+                        check("%s: %s" % (cls.name, why), code == 0 and out == b"hello\n" and said in err, told(code, out, err, server))
+                    else:
+                        check("%s: %s" % (cls.name, why), code == 255 and "refused: ssh-host-key-refused" in err and said in err
+                              and "userauth" not in server.log().lower(), told(code, out, err, server))
+            with cls(work, user_public=user_public, host_cert=good) as server:
+                known = os.path.join(work, "host_cert_known")
+                with open(known, "w") as f:
+                    f.write("@cert-authority * %s\n" % ca_line)
+                # The hybrid where the server has it (OpenSSH 9.6 on the gate's runner has not).
+                for pq in ("off", "require") if offers_hybrid(server.port) else ("off",):
+                    code, out, err = run(server, pq, ["echo", "hello"], known=known)
+                    check("%s: a host certificate with --pq %s" % (cls.name, pq),
+                          code == 0 and out == b"hello\n" and "host certificate accepted" in err, told(code, out, err, server))
+                code, out, err = run(server, "offer", ["cat"], known=known, input=os.path.join(work, "lines"), extra=["--rekey", "65536"])
+                check("%s: a host certificate across re-keys" % cls.name,
+                      code == 0 and len(out) > 300000 and exchanges(err) > 1, told(code, out, err, server))
+                code, out, err = run(server, "offer", ["echo", "hello"], known=known, extra=["--signer"])
+                check("%s: the host signing, bound to a certificate host key where the server binds" % cls.name,
+                      code == 0 and out == b"hello\n", told(code, out, err, server))
+                if cls.name == "openssh":
+                    log = server.log()
+                    check("openssh: its log names the bound method under a certificate host key",
+                          "publickey-hostbound-v00@openssh.com" in log, log[-1500:])
+        except servers.Missing as e:
+            if cls.name == "openssh" and os.environ.get("CLIENT_NEED_SSHD") == "1":
+                check("openssh's sshd is installed (CLIENT_NEED_SSHD=1)", False, str(e))
+            else:
+                print("skip %s's host certificates: %s is not installed" % (cls.name, e))
 
 
 def exchanges(err):
