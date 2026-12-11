@@ -637,7 +637,8 @@ client's half of it; decided there on 2026-12-11):
 - **A re-key** must present the same key and, for a certificate, the same blob, or it is `ssh-host-key-refused`.
   OpenSSH compares only the key; a server that renews its certificate mid-session is refused here. **[choice]**
 - **Bound to a certificate.** `publickey-hostbound-v00@openssh.com` binds the server's whole certificate blob, as
-  OpenSSH binds `kex->initial_hostkey` **[read: `sshconnect2.c`; to see against `sshd` in CI]**.
+  OpenSSH binds `kex->initial_hostkey` **[read: `sshconnect2.c`; seen: OpenSSH 9.6's `sshd` takes it and logs the
+  bound method, in the gate's CI run of the PR]**.
 - **The layout**: the fixed part grows from 2,244 to 3,272 bytes for both roles: the certificate's length (4) and
   the certificate (1,024). Two flags: certificates asked for, and one agreed. `sign_cap()` grows by 976 bytes.
 - **`examples/ssh`** asks for a certificate when a `@cert-authority` line's patterns match the server's name, takes one
@@ -658,8 +659,9 @@ client's half of it; decided there on 2026-12-11):
   for another name (`cert.principal`), a window passed (`cert.expired`) or not begun (`cert.not-yet`), another CA
   (`cert.other-ca`), a user certificate (`cert.wrong-kind`), a CA a `!` pattern takes away, a revoked CA, a revoked
   certified key; a certificate refused but whose key is listed goes on, judged by its key. With `--pq off` and
-  `require`, across re-keys, and bound with the host signing. Nineteen checks pass against asyncssh; OpenSSH's are CI's,
-  **[to see]** until its run.
+  `require` (where the server has the hybrid), across re-keys, and bound with the host signing. Nineteen checks pass
+  against asyncssh here; against OpenSSH 9.6's `sshd` in CI the same but `--pq require`, which it cannot agree to,
+  and one more, that its log names the bound method.
 - **Mutants**: seven new (`scripts/mutants.py "slice d"`).
 
 ## 12. Decisions, taken

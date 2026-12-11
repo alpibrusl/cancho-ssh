@@ -359,7 +359,8 @@ def host_certificates(run, told, work, user, user_public):
                 known = os.path.join(work, "host_cert_known")
                 with open(known, "w") as f:
                     f.write("@cert-authority * %s\n" % ca_line)
-                for pq in ("off", "require"):
+                # The hybrid where the server has it (OpenSSH 9.6 on the gate's runner has not).
+                for pq in ("off", "require") if offers_hybrid(server.port) else ("off",):
                     code, out, err = run(server, pq, ["echo", "hello"], known=known)
                     check("%s: a host certificate with --pq %s" % (cls.name, pq),
                           code == 0 and out == b"hello\n" and "host certificate accepted" in err, told(code, out, err, server))
