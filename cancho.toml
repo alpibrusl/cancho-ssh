@@ -1,6 +1,6 @@
 [package]
 name = "ssh"
-cancho = "e5473829b4a79b6ccca68ee19ea8f5534c1b89df"
+cancho = "431f76288e9bbcfa361f608e1355b55b2de25523"
 
 [[bin]]
 name = "sshd"
