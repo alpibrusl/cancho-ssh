@@ -10,8 +10,9 @@ edition 9;
 //
 // `<host-key-file>` is the 32 bytes of an Ed25519 seed (`head -c 32 /dev/urandom > host_key`). Its public key is
 // printed at the start as OpenSSH writes one, for a `known_hosts` file. `<authorized-keys-file>` is OpenSSH's
-// `authorized_keys`: every `ssh-ed25519` line in it may log in, as any user name. Each connection's 32 bytes of
-// entropy come from `/dev/urandom`.
+// `authorized_keys`: every `ssh-ed25519` line in it may log in, as any user name, and a `cert-authority ssh-ed25519`
+// line's user certificates as a user they name (`sshd_keys.may_log_in`). Each connection's 32 bytes of entropy come
+// from `/dev/urandom`.
 //
 // A client that does not log in within 30 seconds, or sends nothing for 10 minutes, is disconnected. Exit status:
 // 2 a usage error, 3 the port cannot be listened on, 5 a file cannot be read.
@@ -66,7 +67,7 @@ fn inq_cap() -> [] int {
 
 // One connection, from the first byte to the last: answers why it ended (`ssh.refusal_tag`), or 0 if the socket
 // ended first. `ints` and `bytes` were started (`ssh.start`); `inq` is where the socket is read into.
-fn serve[&c, &k, &n, &b, &s, &q, &l, &u](conn: &!c Conn, clock: &k Clock, ints: &!n [int], bytes: &!b [byte], st: &!s [int], sb: &!q [byte], list: &l [byte], inq: &!u [byte]) -> [conn_read, conn_write, poll, clock] int {
+fn serve[&c, &k, &n, &b, &s, &q, &l, &a, &u](conn: &!c Conn, clock: &k Clock, ints: &!n [int], bytes: &!b [byte], st: &!s [int], sb: &!q [byte], list: &l [byte], cas: &a [byte], inq: &!u [byte]) -> [conn_read, conn_write, poll, clock] int {
     match poller_new() {
         Polling::Failed(e) => {
             return 0;
@@ -127,7 +128,14 @@ fn serve[&c, &k, &n, &b, &s, &q, &l, &u](conn: &!c Conn, clock: &k Clock, ints: 
                             to = 0;
                         }
                         if ssh.wants(ints) == ssh.want_auth() {
-                            ssh.auth_decide(ints, bytes, ssh.key_listed(list, ssh.auth_key(ints, bytes)));
+                            // a certificate is judged as one, never as the key it certifies
+                            var accept = false;
+                            if len(ssh.auth_certificate(ints, bytes)) > 0 {
+                                accept = keys.may_log_in(ssh.auth_certificate(ints, bytes), cas, ssh.user(ints, bytes), clock_unix_ms(clock) / 1000);
+                            } else {
+                                accept = ssh.key_listed(list, ssh.auth_key(ints, bytes));
+                            }
+                            ssh.auth_decide(ints, bytes, accept);
                             moved = true;
                         }
                         let kind = ssh.session(ints);
@@ -217,7 +225,7 @@ fn serve[&c, &k, &n, &b, &s, &q, &l, &u](conn: &!c Conn, clock: &k Clock, ints: 
 }
 
 // Accepts connections one after another, for ever. Answers only when the listener fails.
-fn accept_all[&i, &h, &l, &k, &f, &s, &p, &a](io: &!i Io, heap: &!h Heap, listener: &!l Listener, clock: &k Clock, fs: &f Fs(""), seed: &s [byte], public: &p [byte], list: &a [byte]) -> [io_write, heap, conn_accept, conn_read, conn_write, poll, clock, fs_read("")] int {
+fn accept_all[&i, &h, &l, &k, &f, &s, &p, &a, &c](io: &!i Io, heap: &!h Heap, listener: &!l Listener, clock: &k Clock, fs: &f Fs(""), seed: &s [byte], public: &p [byte], list: &a [byte], cas: &c [byte]) -> [io_write, heap, conn_accept, conn_read, conn_write, poll, clock, fs_read("")] int {
     let intsb = box_slice(heap, ssh.ints_len(), 0);
     let bytesb = box_slice(heap, ssh.bytes_len(ssh.packet_max()), byte_of(0));
     let inqb = box_slice(heap, inq_cap(), byte_of(0));
@@ -240,7 +248,7 @@ fn accept_all[&i, &h, &l, &k, &f, &s, &p, &a](io: &!i Io, heap: &!h Heap, listen
                                     borrow mut conn as &!ch in {
                                         conn_nonblocking(ch);
                                         if ssh.start(contents(iw), contents(bw), seed, public, entropy) == 0 {
-                                            ended = serve(ch, clock, contents(iw), contents(bw), st, sb, list, contents(qw));
+                                            ended = serve(ch, clock, contents(iw), contents(bw), st, sb, list, cas, contents(qw));
                                         }
                                     }
                                 }
@@ -298,6 +306,7 @@ fn main(world: World) -> [] int {
                     let list = alloc_slice[r](2048, byte_of(0));
                     let line = alloc_slice[r](96, byte_of(0));
                     var count = 0;
+                    var authorities = 0;
                     borrow fs as &f in {
                         if fs_read(f, arg(g, 2), seed) != 32 {
                             io.error_all(i, "sshd: the host key file must hold exactly 32 bytes\n");
@@ -308,7 +317,8 @@ fn main(world: World) -> [] int {
                                 io.error_all(i, "sshd: cannot read the authorized keys file\n");
                                 status = 5;
                             } else {
-                                count = keys.read(text[0..got], list);
+                                count = keys.read(text[0..got], list[0..1024]);
+                                authorities = keys.read_authorities(text[0..got], list[1024..2048]);
                             }
                         }
                     }
@@ -319,6 +329,8 @@ fn main(world: World) -> [] int {
                         io.newline(i);
                         io.write_all(i, "authorized keys ");
                         io.print_int(i, count);
+                        io.write_all(i, ", certificate authorities ");
+                        io.print_int(i, authorities);
                         io.newline(i);
                         borrow net as &n in {
                             match tcp_listen_on(n, "127.0.0.1", port_of(arg(g, 1)), 8, 0) {
@@ -332,7 +344,7 @@ fn main(world: World) -> [] int {
                                         borrow mut heap as &!h in {
                                             borrow clock as &k in {
                                                 borrow fs as &f in {
-                                                    status = accept_all(i, h, lh, k, f, seed[0..32], public, list[0..count * 32]);
+                                                    status = accept_all(i, h, lh, k, f, seed[0..32], public, list[0..count * 32], list[1024..1024 + authorities * 32]);
                                                 }
                                             }
                                         }
