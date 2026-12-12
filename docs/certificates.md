@@ -1,6 +1,6 @@
 # OpenSSH certificates, read, checked and made
 
-> **Status: built 2026-12-07; slice a of cancho-os's `docs/ssh-certificates.md`.** `src/cert.cho`
+> **Status: built 2026-12-07; slice a of cancho-os's `docs/ssh-certificates.md`. Section 5, the server taking a user's certificate, designed 2026-12-12.** `src/cert.cho`
 > (`ssh_cert`) reads, checks and makes Ed25519 certificates in OpenSSH's format (`ssh-ed25519-cert-v01@openssh.com`).
 > Pure, like the rest of the package: given bytes it says what they are, with no clock, no heap beyond a region of
 > 64 bytes, and no trap on any bytes. cancho-os uses it to make a run's certificate (its slice c2) and to check a host's
@@ -78,3 +78,46 @@ three seconds, among them:
 - bytes after the signature;
 - options out of order made;
 - another CA's certificate taken.
+
+## 5. The server takes a user's certificate (written before the code, 2026-12-12)
+
+Asked for by cancho-os's film C (its `docs/film-c.md`, slice 4): one cancho-os logs in to another with a certificate
+its own issuer signed, so the other must take one. Until now only the client presented a certificate; the server
+took `ssh-ed25519` keys alone.
+
+What the package does, and what it leaves to the host, as for a key (`docs/design.md` section 4: the package checks
+that the client holds the key, the host says whether that key may log in):
+
+- **The request.** A `publickey` request whose algorithm is `ssh-ed25519-cert-v01@openssh.com` and whose blob `read`
+  takes as a certificate is kept as a key's is: the user, and the **certified key** in `b_auth_key`, which is the key
+  the signature is checked under. The signature blob is `ssh-ed25519`, 83 bytes, as OpenSSH signs with an Ed25519
+  certificate **[read]** (`sshkey_sign` signs with the plain key's algorithm). A blob `read` refuses is a failure,
+  counted, and the host is not asked. The flag `f_certificate` (the client's, which a server never set) says that the
+  request waiting, and after success the login, is by a certificate.
+- **The host judges the certificate.** `auth_certificate(ints, bytes)` gives its bytes while the request waits
+  (`want_auth`), and nothing for a key. The package has no clock and no list of CAs, so it does not call `check`; the
+  host does, with its CA, `user()`, the user `user(ints, bytes)` names and its time, then answers `auth_decide` as for
+  a key. **[choice]** Nothing but the host decides, so a host that knows no certificates takes none: `key_listed`
+  of a certified key is the host's mistake to make, and both examples and cancho-os ask `auth_certificate` first.
+- **`PK_OK`** names the algorithm and the blob as the client sent them (RFC 4252 7: "the same as in the request").
+- **After success** `auth_ca(ints, bytes)` gives the CA's 32 bytes, kept in `b_auth_ca`, 1024, in the 128 bytes that
+  are the client's and zero on a server; nothing for a login by key. A host names the login by it: cancho-os records
+  the issuer, not a key it never saw before.
+- **Critical options** are the host's: `check` knows `force-command` and `source-address`, and a host that does not
+  do what one says must refuse the certificate. Both hosts here refuse any certificate that has one **[choice]**.
+
+**`examples/sshd`** reads `cert-authority ssh-ed25519 <key> [comment]` lines in `authorized_keys`, OpenSSH's form
+**[read]**, sshd(8) AUTHORIZED_KEYS FILE FORMAT: a certificate that CA signed, a user's, naming the user asked for, in
+its window by `clock_unix_ms`, with no critical option, may log in. The CA's key is not a key that may log in by itself.
+
+How it is judged (written before the code):
+
+- **OpenSSH's client** (`scripts/interop.py`), with a key and a certificate `ssh-keygen -s` signed, `-o
+  CertificateFile=`: logs in as a user the certificate names, and `whoami` says that user. Refused, with nothing run:
+  a user it does not name; a certificate from a CA the file does not list; one whose window has ended, and one not yet
+  begun; a host's certificate; one with `force-command`. The CA's own key, offered as a key, is refused. The plain key
+  logins of before still pass.
+- **`tests/server_test.cho`**: a request with a certificate, the query then the signed one, gives `want_auth`,
+  `auth_certificate` the same bytes, `PK_OK` the algorithm and blob back, and after success `auth_ca` the CA; a
+  certificate cut short or with one byte changed in its type is refused without asking the host; a key login's
+  `auth_certificate` and `auth_ca` are empty.

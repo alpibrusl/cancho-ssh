@@ -575,6 +575,11 @@ pub fn b_peer_host_key() -> [] int {
     return 1024;
 }
 
+// The server's, in the same place: the CA of the certificate a user logged in with (`docs/certificates.md` section 5).
+pub fn b_auth_ca() -> [] int {
+    return 1024;
+}
+
 pub fn b_x25519_secret() -> [] int {
     return 1056;
 }

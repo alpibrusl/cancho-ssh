@@ -1,0 +1,212 @@
+edition 7;
+import std.ed25519;
+import std.test;
+import ssh_auth as auth;
+import ssh_cert as cert;
+import ssh_server as ssh;
+import ssh_slot as slot;
+import ssh_wire as wire;
+
+// A login by a user's certificate, on the server, fed by hand (`docs/certificates.md` section 5): the request is put
+// where a packet's payload is, in the login phase, and `ssh_auth` is asked as the server asks it. The exchange and the
+// session around it are `scripts/interop.py`'s, with OpenSSH's client.
+
+fn bytes_len() -> [] int {
+    return ssh.bytes_len(ssh.packet_min());
+}
+
+// A fresh server in `ints` and `bytes`, already in the login phase.
+fn begin[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
+    region r {
+        let seed = alloc_slice[r](32, byte_of(7));
+        let public = alloc_slice[r](32, byte_of(0));
+        let entropy = alloc_slice[r](32, byte_of(9));
+        ed25519.public_key_from_seed(seed, public);
+        ssh.start(ints, bytes, seed, public, entropy);
+    }
+    ints[slot.i_phase()] = slot.phase_auth();
+    return 0;
+}
+
+// A user's certificate of the key of seed `user_seed`, naming `alice`, signed by the CA of seed `ca_seed`, into `out`:
+// its length.
+fn certificate[&o, &u, &c](out: &!o [byte], user_seed: &u [byte], ca_seed: &c [byte]) -> [] int {
+    var n = 0;
+    region r {
+        let key = alloc_slice[r](32, byte_of(0));
+        let ca = alloc_slice[r](32, byte_of(0));
+        let nonce = alloc_slice[r](32, byte_of(5));
+        let names = alloc_slice[r](16, byte_of(0));
+        let numbers = alloc_slice[r](7, 0);
+        ed25519.public_key_from_seed(user_seed, key);
+        ed25519.public_key_from_seed(ca_seed, ca);
+        let p = cert.put_name(names, 0, "alice");
+        numbers[1] = 3;
+        numbers[2] = cert.user();
+        numbers[6] = 2000000000;
+        n = cert.make(out, nonce, key, numbers, "test", names[0..p], "", "", ca_seed, ca);
+    }
+    return n;
+}
+
+// A `publickey` request as `alice` with algorithm `algorithm` and blob `blob`, at `bytes[at..]`: where its signature
+// would begin. Signed with `seed` when `signed`, over the session identifier `bytes[slot.b_session_id()..]`.
+fn request[&b, &a, &k, &s](bytes: &!b [byte], at: int, algorithm: &a [byte], blob: &k [byte], seed: &s [byte], signed: bool) -> [] int {
+    var p = wire.put_byte(bytes, at, 50);
+    p = wire.put_string(bytes, p, "alice");
+    p = wire.put_string(bytes, p, "ssh-connection");
+    p = wire.put_string(bytes, p, "publickey");
+    if signed {
+        p = wire.put_byte(bytes, p, 1);
+    } else {
+        p = wire.put_byte(bytes, p, 0);
+    }
+    p = wire.put_string(bytes, p, algorithm);
+    p = wire.put_string(bytes, p, blob);
+    let sig = p - at;
+    if signed {
+        region r {
+            let over = alloc_slice[r](36 + sig, byte_of(0));
+            let s = alloc_slice[r](64, byte_of(0));
+            let q = wire.put_string(over, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);
+            wire.put_bytes(over, q, bytes[at..at + sig]);
+            ed25519.sign(seed, over, s);
+            p = wire.put_u32(bytes, p, 83);
+            p = wire.put_string(bytes, p, "ssh-ed25519");
+            p = wire.put_string(bytes, p, s);
+        }
+    }
+    return p - at;
+}
+
+// The payload of the last packet pending (in the clear), past the server's identification line.
+fn last_payload[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    let out = ssh.pending(ints, bytes);
+    var at = 0;
+    while at + 1 < len(out) && !(int_of(out[at]) == 13 && int_of(out[at + 1]) == 10) {
+        at = at + 1;
+    }
+    at = at + 2;
+    var last = 0;
+    var size = 0;
+    while at + 5 <= len(out) {
+        last = at;
+        size = wire.u32_at(out, at);
+        at = at + 4 + size;
+    }
+    let pad = int_of(out[last + 4]);
+    return out[last + 5..last + 4 + size - pad];
+}
+
+fn test_a_certificate_is_given_to_the_host_and_its_ca_kept_after_the_login() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let user_seed = alloc_slice[r](32, byte_of(21));
+        let ca_seed = alloc_slice[r](32, byte_of(42));
+        let key = alloc_slice[r](32, byte_of(0));
+        let ca = alloc_slice[r](32, byte_of(0));
+        let blob = alloc_slice[r](512, byte_of(0));
+        ed25519.public_key_from_seed(user_seed, key);
+        ed25519.public_key_from_seed(ca_seed, ca);
+        let bn = certificate(blob, user_seed, ca_seed);
+        test.assert(bn > 0);
+        begin(ints, bytes);
+        let at = slot.payload_at(ints);
+        // the query: the host is asked, given the certificate, and `PK_OK` names the algorithm and the blob back
+        var n = request(bytes, at, "ssh-ed25519-cert-v01@openssh.com", blob[0..bn], user_seed, false);
+        test.assert_eq(auth.on_request(ints, bytes, at, n), 1);
+        test.assert_eq(ssh.wants(ints), ssh.want_auth());
+        test.assert(wire.equal(ssh.auth_certificate(ints, bytes), blob[0..bn]));
+        test.assert(wire.equal(ssh.auth_key(ints, bytes), key));
+        test.assert_eq(len(ssh.auth_ca(ints, bytes)), 0);
+        test.assert_eq(ssh.auth_decide(ints, bytes, true), 0);
+        let ok = last_payload(ints, bytes);
+        test.assert_eq(int_of(ok[0]), 60);
+        test.assert_eq(wire.u32_at(ok, 1), 32);
+        test.assert(wire.equal(ok[5..37], "ssh-ed25519-cert-v01@openssh.com"));
+        test.assert(wire.equal(ok[41..41 + bn], blob[0..bn]));
+        test.assert_eq(len(ok), 41 + bn);
+        // signed: success, and the CA is kept
+        n = request(bytes, at, "ssh-ed25519-cert-v01@openssh.com", blob[0..bn], user_seed, true);
+        test.assert_eq(auth.on_request(ints, bytes, at, n), 1);
+        test.assert(wire.equal(ssh.auth_certificate(ints, bytes), blob[0..bn]));
+        ssh.auth_decide(ints, bytes, true);
+        test.assert(ssh.authenticated(ints));
+        test.assert(wire.equal(ssh.auth_ca(ints, bytes), ca));
+        test.assert(wire.equal(ssh.auth_key(ints, bytes), key));
+    }
+    return 0;
+}
+
+fn test_a_signature_by_another_key_than_the_certified_one_is_refused() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let user_seed = alloc_slice[r](32, byte_of(21));
+        let other_seed = alloc_slice[r](32, byte_of(22));
+        let ca_seed = alloc_slice[r](32, byte_of(42));
+        let blob = alloc_slice[r](512, byte_of(0));
+        let bn = certificate(blob, user_seed, ca_seed);
+        begin(ints, bytes);
+        let at = slot.payload_at(ints);
+        let n = request(bytes, at, "ssh-ed25519-cert-v01@openssh.com", blob[0..bn], other_seed, true);
+        test.assert_eq(auth.on_request(ints, bytes, at, n), 1);
+        ssh.auth_decide(ints, bytes, true);
+        test.assert(!ssh.authenticated(ints));
+        test.assert_eq(int_of(last_payload(ints, bytes)[0]), 51);
+        test.assert_eq(len(ssh.auth_ca(ints, bytes)), 0);
+    }
+    return 0;
+}
+
+fn test_a_certificate_cut_short_or_with_its_type_changed_is_refused_without_asking_the_host() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let user_seed = alloc_slice[r](32, byte_of(21));
+        let ca_seed = alloc_slice[r](32, byte_of(42));
+        let blob = alloc_slice[r](512, byte_of(0));
+        let bn = certificate(blob, user_seed, ca_seed);
+        var cut = 0;
+        while cut < bn {
+            begin(ints, bytes);
+            let at = slot.payload_at(ints);
+            let n = request(bytes, at, "ssh-ed25519-cert-v01@openssh.com", blob[0..cut], user_seed, false);
+            test.assert_eq(auth.on_request(ints, bytes, at, n), 0);
+            test.assert_eq(ssh.wants(ints), ssh.want_input());
+            test.assert_eq(len(ssh.auth_certificate(ints, bytes)), 0);
+            cut = cut + 7;
+        }
+        blob[10] = byte_of(int_of(blob[10]) ^ 1);
+        begin(ints, bytes);
+        let at = slot.payload_at(ints);
+        let n = request(bytes, at, "ssh-ed25519-cert-v01@openssh.com", blob[0..bn], user_seed, false);
+        test.assert_eq(auth.on_request(ints, bytes, at, n), 0);
+        test.assert_eq(int_of(last_payload(ints, bytes)[0]), 51);
+    }
+    return 0;
+}
+
+fn test_a_login_by_a_key_has_no_certificate_and_no_ca() -> [] int {
+    region r {
+        let ints = alloc_slice[r](ssh.ints_len(), 0);
+        let bytes = alloc_slice[r](bytes_len(), byte_of(0));
+        let user_seed = alloc_slice[r](32, byte_of(21));
+        let key = alloc_slice[r](32, byte_of(0));
+        let blob = alloc_slice[r](51, byte_of(0));
+        ed25519.public_key_from_seed(user_seed, key);
+        var p = wire.put_string(blob, 0, "ssh-ed25519");
+        wire.put_string(blob, p, key);
+        begin(ints, bytes);
+        let at = slot.payload_at(ints);
+        let n = request(bytes, at, "ssh-ed25519", blob, user_seed, true);
+        test.assert_eq(auth.on_request(ints, bytes, at, n), 1);
+        test.assert_eq(len(ssh.auth_certificate(ints, bytes)), 0);
+        test.assert(wire.equal(ssh.auth_key(ints, bytes), key));
+        ssh.auth_decide(ints, bytes, true);
+        test.assert(ssh.authenticated(ints));
+        test.assert_eq(len(ssh.auth_ca(ints, bytes)), 0);
+    }
+    return 0;
+}

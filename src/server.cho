@@ -14,7 +14,7 @@ import ssh_wire as wire;
 //         send pending(ints, bytes) to the client, then sent(ints, bytes, n)
 //         wants(ints):
 //             want_input    read from the client, feed(ints, bytes, data)
-//             want_auth     auth_user, auth_key; auth_decide(ints, bytes, accept)
+//             want_auth     user, auth_key, auth_certificate; auth_decide(ints, bytes, accept)
 //             want_data     received(ints, bytes); consume(ints, bytes, n)
 //             want_nothing  the connection is over (failure(ints) says why): close, forget(ints, bytes)
 //         session(ints) != 0: write(ints, bytes, output), and exit_session(ints, bytes, status) to end it
@@ -384,6 +384,21 @@ pub fn user[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
 // The 32-byte Ed25519 public key of the request that waits.
 pub fn auth_key[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
     return bytes[slot.b_auth_key()..slot.b_auth_key() + 32];
+}
+
+// The certificate of the request that waits, when it is by one (`docs/certificates.md` section 5); nothing for a key.
+// The host judges it (`ssh_cert.check`, with its CA, `ssh_cert.user()`, `user` and its time); `auth_key` is then the
+// key it certifies.
+pub fn auth_certificate[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    return auth.certificate(ints, bytes, slot.payload_at(ints));
+}
+
+// After a login by a certificate, its CA's 32-byte key; nothing after a login by a key, or before a login.
+pub fn auth_ca[&i, &b](ints: &i [int], bytes: &b [byte]) -> [] &b [byte] {
+    if ints[slot.i_phase()] != slot.phase_open() || !slot.has(ints, slot.f_certificate()) {
+        return bytes[0..0];
+    }
+    return bytes[slot.b_auth_ca()..slot.b_auth_ca() + 32];
 }
 
 // Is `key` one of the 32-byte keys that `list` is made of, end to end?

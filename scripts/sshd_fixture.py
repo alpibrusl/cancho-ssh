@@ -3,6 +3,9 @@
     with Server(root) as server:
         server.port, server.dir, server.known_hosts, server.identity
 
+`authorized`, if given, is called with the server's directory before it starts, and what it answers is added to
+`authorized_keys` (`cert-authority` lines, for one).
+
 `CANCHO` names the compiler (default: `cancho` on the path). The server's output is `server.log()`.
 """
 import os
@@ -37,9 +40,10 @@ def free_port():
 
 
 class Server:
-    def __init__(self, root, binary=None):
+    def __init__(self, root, binary=None, authorized=None):
         self.root = root
         self.binary = binary or build(root)
+        self.more = authorized
 
     def __enter__(self):
         self.dir = tempfile.mkdtemp(prefix="cancho-ssh-")
@@ -52,6 +56,9 @@ class Server:
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", path], check=True)
         self.authorized = os.path.join(self.dir, "authorized_keys")
         shutil.copy(self.identity + ".pub", self.authorized)
+        if self.more:
+            with open(self.authorized, "a") as f:
+                f.write(self.more(self.dir))
         self.port = free_port()
         self.out = open(os.path.join(self.dir, "sshd.log"), "wb")
         self.process = subprocess.Popen([self.binary, str(self.port), self.host_key, self.authorized], stdout=self.out, stderr=subprocess.STDOUT)

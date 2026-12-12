@@ -118,6 +118,7 @@ tests/cipher_test.cho 7
 tests/server_test.cho 25
 tests/client_test.cho 16
 tests/cert_test.cho 9
+tests/auth_test.cho 4
 LIST
 fi
 

@@ -1,9 +1,11 @@
 edition 7;
 module sshd_keys;
+import ssh_cert as cert;
 
 // `sshd_keys` -- the keys of `examples/sshd` as OpenSSH writes them: `ssh-ed25519 <base64> [comment]`, one a line,
-// which is the format of `authorized_keys` and of a `.pub` file. Only Ed25519 lines are read; every other line is
-// passed over.
+// which is the format of `authorized_keys` and of a `.pub` file, and `cert-authority ssh-ed25519 <base64> [comment]`,
+// a CA whose user certificates may log in (sshd(8), AUTHORIZED_KEYS FILE FORMAT; `docs/certificates.md` section 5).
+// Only Ed25519 lines are read; every other line is passed over.
 
 fn value_of(c: int) -> [] int {
     if c >= 'A' && c <= 'Z' {
@@ -80,6 +82,33 @@ fn starts[&t, &p](text: &t [byte], at: int, prefix: &p [byte]) -> [] bool {
 
 // Reads the Ed25519 keys of `text` into `list`, 32 bytes each, end to end; answers how many keys.
 pub fn read[&t, &l](text: &t [byte], list: &!l [byte]) -> [] int {
+    return read_after(text, "", list);
+}
+
+// Reads the CAs of `text`'s `cert-authority` lines into `list`, 32 bytes each, end to end; answers how many.
+pub fn read_authorities[&t, &l](text: &t [byte], list: &!l [byte]) -> [] int {
+    return read_after(text, "cert-authority ", list);
+}
+
+// May a user certificate `blob` log in as `user` at `now` (seconds since 1970)? When a CA of `list` signed it, it
+// names `user`, `now` is in its window, and it has no critical option: this server runs no command a certificate
+// forces, and checks no address, so it takes none that says to (`docs/certificates.md` section 5).
+pub fn may_log_in[&b, &l, &u](blob: &b [byte], list: &l [byte], user: &u [byte], now: int) -> [] bool {
+    var may = false;
+    region r {
+        let f = alloc_slice[r](cert.facts(), 0);
+        var at = 0;
+        while at + 32 <= len(list) && !may {
+            may = cert.check(blob, f, list[at..at + 32], cert.user(), user, now) == 0 && f[cert.f_critical_len()] == 0;
+            at = at + 32;
+        }
+    }
+    return may;
+}
+
+// The keys of the lines that begin with `prefix` and then `ssh-ed25519 `.
+fn read_after[&t, &p, &l](text: &t [byte], prefix: &p [byte], list: &!l [byte]) -> [] int {
+    let skip = len(prefix);
     var count = 0;
     var at = 0;
     region r {
@@ -89,13 +118,13 @@ pub fn read[&t, &l](text: &t [byte], list: &!l [byte]) -> [] int {
             while end < len(text) && int_of(text[end]) != '\n' {
                 end = end + 1;
             }
-            if starts(text, at, "ssh-ed25519 ") {
-                var stop = at + 12;
+            if starts(text, at, prefix) && starts(text, at + skip, "ssh-ed25519 ") {
+                var stop = at + skip + 12;
                 while stop < end && int_of(text[stop]) != ' ' && int_of(text[stop]) != '\r' {
                     stop = stop + 1;
                 }
                 // The blob is `string "ssh-ed25519"`, `string` of 32 bytes: 51 bytes, the key the last 32.
-                if decode(text[at + 12..stop], blob) == 51 && (count + 1) * 32 <= len(list) {
+                if decode(text[at + skip + 12..stop], blob) == 51 && (count + 1) * 32 <= len(list) {
                     copy_into(list[count * 32..count * 32 + 32], blob[19..51]);
                     count = count + 1;
                 }

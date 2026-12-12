@@ -39,6 +39,57 @@ def ssh(server, *args, identity=None, known_hosts=None, stdin=b"", options=(), v
     return subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
 
 
+def keygen(path):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", path], check=True)
+    return path
+
+
+def certified(ca, key, *flags):
+    """A certificate of `key` that `ca` signs, with `ssh-keygen -s`'s `flags`: the path of `key`'s `-cert.pub`."""
+    subprocess.run(["ssh-keygen", "-q", "-s", ca, "-I", "interop", *flags, key + ".pub"], check=True, capture_output=True)
+    return key + "-cert.pub"
+
+
+def certificates():
+    """A user's certificate logs in by a `cert-authority` line, as the user it names and nothing else
+    (docs/certificates.md, section 5): OpenSSH's client, a certificate `ssh-keygen -s` signed."""
+    def authorities(d):
+        keygen(os.path.join(d, "ca"))
+        keygen(os.path.join(d, "other_ca"))
+        with open(os.path.join(d, "ca.pub")) as f:
+            return "cert-authority " + f.read()
+    with Server(ROOT, binary=os.path.join(ROOT, "build", "sshd"), authorized=authorities) as server:
+        check("the server reads one certificate authority", "certificate authorities 1" in server.log(), server.log())
+        ca = os.path.join(server.dir, "ca")
+        n = [0]
+
+        def login(*flags, signer=ca):
+            n[0] += 1
+            key = keygen(os.path.join(server.dir, "user%d" % n[0]))
+            cert = certified(signer, key, *flags)
+            return ssh(server, "whoami", identity=key, options=["CertificateFile=" + cert])
+
+        r = login("-n", "alice", "-V", "-5m:+5m")
+        check("a certificate the CA signed, naming the user, logs in as that user",
+              r.returncode == 0 and r.stdout == b"alice\n" and b"Server accepts key: " in r.stderr and b"ED25519-CERT" in r.stderr,
+              repr((r.returncode, r.stdout, r.stderr[-600:])))
+        for name, flags, signer in (
+                ("one naming another user", ("-n", "bob", "-V", "-5m:+5m"), ca),
+                ("one another CA signed", ("-n", "alice", "-V", "-5m:+5m"), os.path.join(server.dir, "other_ca")),
+                ("one whose window has ended", ("-n", "alice", "-V", "20200101:20200102"), ca),
+                ("one whose window has not begun", ("-n", "alice", "-V", "+1d:+2d"), ca),
+                ("a host's certificate", ("-h", "-n", "alice", "-V", "-5m:+5m"), ca),
+                ("one that forces a command", ("-n", "alice", "-V", "-5m:+5m", "-O", "force-command=echo forced"), ca)):
+            r = login(*flags, signer=signer)
+            check("refused, with nothing run: " + name, r.returncode == 255 and b"Permission denied" in r.stderr and r.stdout == b"",
+                  repr((r.returncode, r.stdout, r.stderr[-300:])))
+        r = ssh(server, "whoami", identity=ca)
+        check("the CA's own key is not a key that may log in", r.returncode == 255 and b"Permission denied" in r.stderr and r.stdout == b"",
+              repr((r.returncode, r.stderr[-300:])))
+        r = ssh(server, "whoami")
+        check("a key authorized_keys lists still logs in beside the CA", r.returncode == 0 and r.stdout == b"alice\n", repr((r.returncode, r.stderr[-300:])))
+
+
 def main():
     with Server(ROOT) as server:
         r = ssh(server, "echo", "hello from cancho")
@@ -251,6 +302,7 @@ def main():
         reasons = server.ended(1)
         check("every connection ended by the client's disconnect or a refusal with a tag",
               all(r.startswith("ssh-") or r == "socket closed" for r in reasons), repr(reasons))
+    certificates()
     print("%d failed" % len(failed) if failed else "all passed")
     return 1 if failed else 0
 
