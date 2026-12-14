@@ -1,12 +1,14 @@
 edition 7;
 module ssh_auth;
 import std.ed25519;
+import ssh_cert as cert;
 import ssh_slot as slot;
 import ssh_wire as wire;
 
 // `ssh_auth` -- the service request (RFC 4253 section 10) and user authentication by public key (RFC 4252 section 7,
-// RFC 8709), `ssh-ed25519` only. This module checks that the client holds the key; whether that key may log in as
-// that user is the host's answer (`docs/design.md` section 4).
+// RFC 8709), `ssh-ed25519` only, as a key or in a user's certificate (`docs/certificates.md` section 5). This module
+// checks that the client holds the key; whether that key, or that certificate, may log in as that user is the host's
+// answer (`docs/design.md` section 4).
 //
 // A request the host must answer stays in the input buffer, open, until `decide`: the signature is over its bytes.
 
@@ -17,6 +19,49 @@ pub fn tries_max() -> [] int {
 
 fn key_name() -> [] &static [byte] {
     return "ssh-ed25519";
+}
+
+fn certificate_name() -> [] &static [byte] {
+    return "ssh-ed25519-cert-v01@openssh.com";
+}
+
+// Where the algorithm's string begins in a request that `on_request` took (the payload at `at`): past the message
+// number, the user, the service, the method and the flag.
+fn algorithm_at[&b](bytes: &b [byte], at: int) -> [] int {
+    let sv = 5 + wire.u32_at(bytes, at + 1);
+    let mt = sv + 4 + wire.u32_at(bytes, at + sv);
+    return mt + 4 + wire.u32_at(bytes, at + mt) + 1;
+}
+
+// Where the key blob's string begins in a request that `on_request` took: past the algorithm's.
+fn blob_at[&b](bytes: &b [byte], at: int) -> [] int {
+    let a = algorithm_at(bytes, at);
+    return a + 4 + wire.u32_at(bytes, at + a);
+}
+
+// The certificate of the request that waits (`want_auth`), the payload at `at`, when it is one; nothing otherwise.
+pub fn certificate[&i, &b](ints: &i [int], bytes: &b [byte], at: int) -> [] &b [byte] {
+    if ints[slot.i_want()] != slot.want_auth() || !slot.has(ints, slot.f_certificate()) {
+        return bytes[0..0];
+    }
+    let kb = blob_at(bytes, at);
+    return bytes[at + kb + 4..at + kb + 4 + wire.u32_at(bytes, at + kb)];
+}
+
+// The 32 bytes that `which` (`cert.f_key()` or `cert.f_ca()`) says of the certificate `bytes[from..to]`, copied to
+// `bytes[dest..]`, if `read` takes it as a certificate: true; false and nothing written otherwise.
+fn certified[&b](bytes: &!b [byte], from: int, to: int, which: int, dest: int) -> [] bool {
+    var good = false;
+    region r {
+        let f = alloc_slice[r](cert.facts(), 0);
+        let key = alloc_slice[r](32, byte_of(0));
+        if cert.read(bytes[from..to], f) == 0 {
+            copy_into(key, bytes[from + f[which]..from + f[which] + 32]);
+            copy_into(bytes[dest..dest + 32], key);
+            good = true;
+        }
+    }
+    return good;
 }
 
 // USERAUTH_FAILURE, naming the one method there is. `counted` is false for the method `none`, which is how a client
@@ -121,11 +166,13 @@ pub fn on_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
         return wire.decode();
     }
     var usable = ul > 0 && ul <= slot.user_cap() && wire.equal(bytes[at + sv + 4..at + mt], "ssh-connection");
-    if usable {
-        usable = kl == 51 && wire.equal(bytes[at + rest + 5..at + kb], key_name());
-    }
-    if usable {
-        usable = is_key_blob(bytes, at + kb + 4);
+    var by_certificate = false;
+    if usable && wire.equal(bytes[at + rest + 5..at + kb], certificate_name()) {
+        // the certified key is what signs, so it is kept where a key is (docs/certificates.md, section 5)
+        by_certificate = true;
+        usable = certified(bytes, at + kb + 4, at + sig, cert.f_key(), slot.b_auth_key());
+    } else if usable {
+        usable = kl == 51 && wire.equal(bytes[at + rest + 5..at + kb], key_name()) && is_key_blob(bytes, at + kb + 4);
     }
     if usable && signed {
         // A signature blob is `string "ssh-ed25519"`, `string` of 64 bytes: 83 in all.
@@ -139,7 +186,12 @@ pub fn on_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     }
     copy_into(bytes[slot.b_user()..slot.b_user() + ul], bytes[at + 5..at + 5 + ul]);
     ints[slot.i_user_len()] = ul;
-    copy_into(bytes[slot.b_auth_key()..slot.b_auth_key() + 32], bytes[at + kb + 23..at + kb + 55]);
+    slot.clear_flag(ints, slot.f_certificate());
+    if by_certificate {
+        slot.set_flag(ints, slot.f_certificate());
+    } else {
+        copy_into(bytes[slot.b_auth_key()..slot.b_auth_key() + 32], bytes[at + kb + 23..at + kb + 55]);
+    }
     ints[slot.i_auth_sig_at()] = sig;
     slot.clear_flag(ints, slot.f_auth_signed());
     if signed {
@@ -150,8 +202,9 @@ pub fn on_request[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
 }
 
 // The host's answer to the request that waits. Refused by the host: a failure. Accepted without a signature (a
-// query): PK_OK, and the client will send the request again, signed. Accepted with one: the signature is checked
-// over the session identifier and the request up to it (RFC 4252 section 7), and success opens the connection.
+// query): PK_OK, naming the algorithm and the blob as the request did, and the client will send the request again,
+// signed. Accepted with one: the signature is checked over the session identifier and the request up to it (RFC 4252
+// section 7), and success opens the connection; for a certificate, its CA's key is kept in `b_auth_ca`.
 pub fn decide[&i, &b](ints: &!i [int], bytes: &!b [byte], accept: bool) -> [] int {
     let at = slot.payload_at(ints);
     let sig = ints[slot.i_auth_sig_at()];
@@ -159,11 +212,11 @@ pub fn decide[&i, &b](ints: &!i [int], bytes: &!b [byte], accept: bool) -> [] in
     if !accept {
         result = failure(ints, bytes, true);
     } else if !slot.has(ints, slot.f_auth_signed()) {
+        let a = algorithm_at(bytes, at);
         region r {
-            let m = alloc_slice[r](80, byte_of(0));
+            let m = alloc_slice[r](1 + sig - a, byte_of(0));
             var p = wire.put_byte(m, 0, wire.msg_userauth_pk_ok());
-            p = wire.put_string(m, p, key_name());
-            p = wire.put_string(m, p, bytes[at + sig - 51..at + sig]);
+            p = wire.put_bytes(m, p, bytes[at + a..at + sig]);
             result = slot.queue_packet(ints, bytes, m[0..p]);
         }
     } else {
@@ -173,6 +226,10 @@ pub fn decide[&i, &b](ints: &!i [int], bytes: &!b [byte], accept: bool) -> [] in
             let p = wire.put_string(signed, 0, bytes[slot.b_session_id()..slot.b_session_id() + 32]);
             wire.put_bytes(signed, p, bytes[at..at + sig]);
             good = ed25519.verify(bytes[slot.b_auth_key()..slot.b_auth_key() + 32], signed, bytes[at + sig + 23..at + sig + 87]) == 1;
+        }
+        if good && slot.has(ints, slot.f_certificate()) {
+            let kb = blob_at(bytes, at);
+            good = certified(bytes, at + kb + 4, at + sig, cert.f_ca(), slot.b_auth_ca());
         }
         if good {
             region r {
