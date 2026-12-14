@@ -3,6 +3,7 @@ module ssh_kex_client;
 import std.ed25519;
 import std.mlkem;
 import std.x25519;
+import ssh_cert as cert;
 import ssh_cipher as cipher;
 import ssh_kex as kex;
 import ssh_sha256 as sha;
@@ -94,11 +95,15 @@ fn cipher_chosen[&l](names: &l [byte]) -> [] int {
 
 // This side's KEXINIT payload, for the cookie in `bytes`, into `out` (at least 512 bytes); answers its length. Built
 // again for the exchange hash rather than kept.
-fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, ext: bool, out: &!o [byte]) -> [] int {
+fn our_kexinit[&b, &o](bytes: &b [byte], pq: int, ext: bool, certs: bool, out: &!o [byte]) -> [] int {
     var at = wire.put_byte(out, 0, wire.msg_kexinit());
     at = wire.put_bytes(out, at, bytes[slot.b_cookie()..slot.b_cookie() + 16]);
     at = put_kex_names(out, at, pq, ext);
-    at = wire.put_string(out, at, kex.host_key_name());
+    if certs {
+        at = wire.put_string(out, at, "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519");
+    } else {
+        at = wire.put_string(out, at, kex.host_key_name());
+    }
     at = wire.put_string(out, at, cipher_names());
     at = wire.put_string(out, at, cipher_names());
     at = wire.put_string(out, at, mac_names());
@@ -122,7 +127,7 @@ pub fn send_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte]) -> [] int {
     cipher.draw(bytes[slot.b_generator()..slot.b_generator() + 32], bytes[slot.b_cookie()..slot.b_cookie() + 16]);
     region r {
         let mine = alloc_slice[r](512, byte_of(0));
-        let n = our_kexinit(bytes, ints[slot.i_pq()], ext_info(ints), mine);
+        let n = our_kexinit(bytes, ints[slot.i_pq()], ext_info(ints), slot.has(ints, slot.f_hostcerts()), mine);
         sent = slot.queue_packet(ints, bytes, mine[0..n]);
     }
     if sent < 0 {
@@ -166,6 +171,7 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     var strict = false;
     var guess_right = true;
     var which = 0;
+    var host_cert = false;
     var p = 17;
     var list = 0;
     var whole = n >= 17;
@@ -190,10 +196,15 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
                 }
             }
             if list == 1 {
-                if !wire.listed(names, kex.host_key_name()) {
+                // This side's order decides: a certificate first when it offers them (slice d).
+                host_cert = slot.has(ints, slot.f_hostcerts()) && wire.listed(names, cert.type_name());
+                if !host_cert && !wire.listed(names, kex.host_key_name()) {
                     agreed = false;
                 }
-                if !wire.equal(wire.first_name(names), kex.host_key_name()) {
+                if host_cert && !wire.equal(wire.first_name(names), cert.type_name()) {
+                    guess_right = false;
+                }
+                if !host_cert && !wire.equal(wire.first_name(names), kex.host_key_name()) {
                     guess_right = false;
                 }
             }
@@ -236,6 +247,11 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     if guessed && !guess_right {
         slot.set_flag(ints, slot.f_skip_guess());
     }
+    if host_cert {
+        slot.set_flag(ints, slot.f_host_cert());
+    } else {
+        slot.clear_flag(ints, slot.f_host_cert());
+    }
     let hybrid = which == 2;
     if hybrid {
         slot.set_flag(ints, slot.f_hybrid());
@@ -255,7 +271,7 @@ pub fn on_kexinit[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -
     var sent = 0;
     region r {
         let mine = alloc_slice[r](512, byte_of(0));
-        let m = our_kexinit(bytes, pq, ext_info(ints), mine);
+        let m = our_kexinit(bytes, pq, ext_info(ints), slot.has(ints, slot.f_hostcerts()), mine);
         kex.hash_string(st, mine[0..m]);
         kex.hash_string(st, bytes[at..at + n]);
         // The share: X25519's secret, and ML-KEM's seed for the hybrid, from the generator.
@@ -322,23 +338,42 @@ pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
     }
     let ours = share_len(hybrid);
     let m = bytes[at..at + n];
-    // The host key blob: exactly `ssh-ed25519` and 32 bytes.
-    if wire.string_len(m, 1) != 51 {
+    // The host key blob: exactly `ssh-ed25519` and 32 bytes, or, when the exchange agreed on one (slice d), a
+    // certificate of an Ed25519 key, at most `host_certificate_cap()` bytes, that `ssh_cert.read` takes. Judging the
+    // certificate is the host's (`host_certificate`).
+    let bl = wire.string_len(m, 1);
+    if bl < 0 {
         return wire.decode();
     }
-    let blob = m[5..56];
-    if wire.string_len(blob, 0) != 11 || !wire.equal(blob[4..15], kex.host_key_name()) || wire.string_len(blob, 15) != 32 {
+    let blob = m[5..5 + bl];
+    var key_at = 19;
+    if slot.has(ints, slot.f_host_cert()) {
+        if bl > slot.host_certificate_cap() {
+            return wire.decode();
+        }
+        var shape = 0;
+        region r {
+            let f = alloc_slice[r](cert.facts(), 0);
+            shape = cert.read(blob, f);
+            key_at = f[cert.f_key()];
+        }
+        if shape != 0 {
+            return wire.decode();
+        }
+    } else if bl != 51 || wire.string_len(blob, 0) != 11 || !wire.equal(blob[4..15], kex.host_key_name()) || wire.string_len(blob, 15) != 32 {
         return wire.decode();
     }
     // The server's share.
-    let qs = wire.string_len(m, 56);
+    let qs_at = 5 + bl;
+    let qs = wire.string_len(m, qs_at);
     if qs < 0 {
         return wire.decode();
     }
     if qs != theirs {
         return wire.bad_key_share();
     }
-    let sig_at = 60 + theirs;
+    let share_at = qs_at + 4;
+    let sig_at = share_at + theirs;
     // The signature blob: exactly `ssh-ed25519` and 64 bytes, and nothing after it.
     if wire.string_len(m, sig_at) != 83 || n != sig_at + 4 + 83 {
         return wire.decode();
@@ -347,8 +382,8 @@ pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
     if wire.string_len(sblob, 0) != 11 || !wire.equal(sblob[4..15], kex.host_key_name()) || wire.string_len(sblob, 15) != 64 {
         return wire.decode();
     }
-    let host = blob[19..51];
-    let their_share = m[60..60 + theirs];
+    let host = blob[key_at..key_at + 32];
+    let their_share = m[share_at..share_at + theirs];
     var result = 0;
     region r {
         let k = alloc_slice[r](32, byte_of(0));
@@ -374,8 +409,15 @@ pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
             }
         }
         if result == 0 && slot.has(ints, slot.f_first_kex_done()) {
-            // A re-key: the server's key is the one the host said yes to.
-            if !wire.equal(host, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]) {
+            // A re-key: the server's key is the one the host said yes to, and a certificate the same blob (slice d).
+            let had = wire.u32_at(bytes, slot.b_peer_certificate_len());
+            var same = wire.equal(host, bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32]);
+            if slot.has(ints, slot.f_host_cert()) {
+                same = same && had == bl && wire.equal(blob, bytes[slot.b_peer_certificate()..slot.b_peer_certificate() + had]);
+            } else {
+                same = same && had == 0;
+            }
+            if !same {
                 result = wire.host_key_refused();
             } else {
                 result = 1;
@@ -384,6 +426,10 @@ pub fn on_reply[&i, &b](ints: &!i [int], bytes: &!b [byte], at: int, n: int) -> 
         if result >= 0 {
             copy_into(bytes[slot.b_peer_host_key()..slot.b_peer_host_key() + 32], host);
             if !slot.has(ints, slot.f_first_kex_done()) {
+                if slot.has(ints, slot.f_host_cert()) {
+                    wire.put_u32(bytes, slot.b_peer_certificate_len(), bl);
+                    copy_into(bytes[slot.b_peer_certificate()..slot.b_peer_certificate() + bl], blob);
+                }
                 copy_into(bytes[slot.b_session_id()..slot.b_session_id() + 32], h);
                 // The server's signature over it, for a host that signs the login (`session-bind@openssh.com`).
                 copy_into(bytes[slot.b_exchange_signature()..slot.b_exchange_signature() + 64], sblob[19..83]);

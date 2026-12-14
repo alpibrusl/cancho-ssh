@@ -2,14 +2,14 @@
 """A server of asyncssh's or paramiko's, for the client's tests (`scripts/servers.py`).
 
     pyserver.py asyncssh|paramiko <port> <host-key-file> --kex NAMES --ciphers NAMES --authorized FILE [--banner FILE]
-        [--rekey BYTES]
+        [--rekey BYTES] [--host-cert FILE]
 
 Listens on 127.0.0.1:<port>, with the Ed25519 host key in <host-key-file> (OpenSSH's format), and takes connections
 until it is killed. `--kex` and `--ciphers`, comma-separated, narrow what it offers; empty leaves the library's own.
 The keys in the `--authorized` file (OpenSSH's `authorized_keys`) may log in as anyone, by public key only, and run a
 command, by `sh -c`, or a shell (`sh`), with its input, output, errors and exit status (or signal) passed through.
 A session that asked for a terminal (`pty-req`) runs under a pseudo-terminal of that name and size, with its output
-and errors on the one stream, as a terminal has them. `--banner` is sent before the login. `--rekey` makes the server start a re-key after that many bytes.
+and errors on the one stream, as a terminal has them. `--banner` is sent before the login. `--rekey` makes the server start a re-key after that many bytes. `--host-cert` (asyncssh only) presents an OpenSSH host certificate (`-cert.pub`) beside the key.
 """
 import base64
 import fcntl
@@ -68,7 +68,7 @@ def authorized_keys(path):
     return keys
 
 
-def run_asyncssh(port, key, kex, ciphers, authorized, banner, rekey):
+def run_asyncssh(port, key, kex, ciphers, authorized, banner, rekey, host_cert=None):
     import asyncio
     import signal
     import asyncssh
@@ -145,6 +145,8 @@ def run_asyncssh(port, key, kex, ciphers, authorized, banner, rekey):
             options["encryption_algs"] = ciphers
         if rekey:
             options["rekey_bytes"] = rekey
+        if host_cert:
+            options["server_host_certs"] = [host_cert]
         # No line editor: what a terminal session types goes to the pseudo-terminal as it came.
         await asyncssh.listen("127.0.0.1", port, server_host_keys=[key], server_factory=Server, process_factory=handle,
                               encoding=None, line_editor=False, **options)
@@ -286,7 +288,7 @@ def main():
             banner = f.read().decode("utf-8", "replace")
     rekey = int(option("--rekey")) if option("--rekey") else None
     if which == "asyncssh":
-        run_asyncssh(port, key, kex, ciphers, authorized, banner, rekey)
+        run_asyncssh(port, key, kex, ciphers, authorized, banner, rekey, option("--host-cert"))
     else:
         run_paramiko(port, key, kex, ciphers, authorized, banner, rekey)
 

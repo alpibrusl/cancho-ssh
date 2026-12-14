@@ -30,6 +30,12 @@ edition 9;
 // the bytes whose base64 is the second word of `ssh-keygen -s`'s `-cert.pub`. `--signer` gives the client no seed and
 // signs for it (`sign`), as a kernel that keeps the key would.
 //
+// Slice d (`docs/certificates.md`): a line `@cert-authority <patterns> ssh-ed25519 <key>` of the known hosts file
+// whose patterns match the server's name makes it ask for a host certificate. One is accepted when `ssh_cert.check`
+// passes for one of those CAs, for a host certificate naming `<address>`, at the clock's time; `@revoked` refuses a
+// key as the server's, as the key a certificate certifies or as its CA, outright. A certificate that is not accepted
+// for another reason is judged by its key as a plain key, as OpenSSH does.
+//
 // Exit status: the command's, 0 to 255; with no command, 0 once logged in; 255 for anything else, as `ssh`: a refusal
 // (its tag on standard error), a server that cannot be reached, a file that cannot be read, a usage error, a command
 // that ended by a signal or without a status.
@@ -37,6 +43,7 @@ edition 9;
 import std.bytes;
 import std.ed25519;
 import std.io;
+import ssh_cert as cert;
 import ssh_client as ssh;
 import ssh_known as known;
 import sshd_keys as keys;
@@ -114,6 +121,54 @@ fn listed[&l, &k](list: &l [byte], count: int, key: &k [byte]) -> [] bool {
     return found;
 }
 
+// Where `trust` keeps each kind of key, `trust_room()` bytes each: the host's own keys, its CAs, the keys revoked.
+// `counts` is [own, CAs, revoked, the clock's time in seconds].
+fn trust_room() -> [] int {
+    return 1024;
+}
+
+// The server's key `key`, and its certificate `blob` (empty for a plain key), judged against `trust` for `host`: does
+// the connection go on? Says why not on standard error.
+fn trusted[&i, &k, &c, &t, &n, &h](io: &!i Io, key: &k [byte], blob: &c [byte], trust: &t [byte], counts: &n [int], host: &h [byte]) -> [err_write] bool {
+    let room = trust_room();
+    let cas = trust[room..2 * room];
+    let gone = trust[2 * room..3 * room];
+    if listed(gone, counts[2], key) {
+        io.error_all(io, "ssh: refused: this key is revoked in the known hosts file\n");
+        return false;
+    }
+    if len(blob) > 0 {
+        var code = cert.other_ca();
+        var ca_gone = false;
+        region r {
+            let f = alloc_slice[r](cert.facts(), 0);
+            if cert.read(blob, f) == 0 {
+                ca_gone = listed(gone, counts[2], blob[f[cert.f_ca()]..f[cert.f_ca()] + 32]);
+            }
+            var k = 0;
+            while k < counts[1] && code != 0 && !ca_gone {
+                let one = cert.check(blob, f, cas[k * 32..k * 32 + 32], cert.host(), host, counts[3]);
+                if code == cert.other_ca() || one == 0 {
+                    code = one;
+                }
+                k = k + 1;
+            }
+        }
+        if ca_gone {
+            io.error_all(io, "ssh: refused: the CA of the host certificate is revoked in the known hosts file\n");
+            return false;
+        }
+        if code == 0 {
+            io.error_all(io, "ssh: host certificate accepted\n");
+            return true;
+        }
+        io.error_all(io, "ssh: host certificate not accepted: ");
+        io.error_all(io, cert.tag(code));
+        io.error_all(io, "; judged by its key\n");
+    }
+    return listed(trust, counts[0], key);
+}
+
 // The server's banner to standard error, each byte that is not printable text or a line end shown as `?`: it is the
 // server's text, and a terminal must not take its control bytes as orders.
 fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
@@ -151,7 +206,7 @@ fn show_banner[&i, &t](io: &!i Io, text: &t [byte]) -> [err_write] int {
 // nothing moved: it never waits to read while it could still write (input the server's window takes, or packets
 // the socket takes), so a server that keeps the input until it has more (a buffered pipe) is not waited on for
 // ever (`docs/client.md` section 11).
-fn session[&i, &c, &n, &b, &l, &q, &d, &s, &p](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], count: int, inq: &!q [byte], input: &d [byte], has_command: bool, in_terminal: bool, seed: &s [byte], public: &p [byte]) -> [io_write, err_write, conn_read, conn_write, poll] int {
+fn session[&i, &c, &n, &b, &l, &u, &a, &q, &d, &s, &p](io: &!i Io, conn: &!c Conn, ints: &!n [int], bytes: &!b [byte], list: &l [byte], counts: &u [int], host: &a [byte], inq: &!q [byte], input: &d [byte], has_command: bool, in_terminal: bool, seed: &s [byte], public: &p [byte]) -> [io_write, err_write, conn_read, conn_write, poll] int {
     var going = true;
     var exchanged = false;
     var socket_ended = false;
@@ -250,7 +305,7 @@ fn session[&i, &c, &n, &b, &l, &q, &d, &s, &p](io: &!i Io, conn: &!c Conn, ints:
                             io.error_all(io, "ssh: host key ");
                             io.error_all(io, line[0..keys.line_of(key, line)]);
                             io.error_all(io, "\n");
-                            let accept = listed(list, count, key);
+                            let accept = trusted(io, key, ssh.host_certificate(ints, bytes), list, counts, host);
                             if !accept {
                                 io.error_all(io, "ssh: this key is not in the known hosts file under this server's name\n");
                             }
@@ -401,7 +456,7 @@ fn begin[&n, &b, &c, &t, &o](ints: &!n [int], bytes: &!b [byte], command: &c [by
     return ended;
 }
 
-fn dial[&i, &n, &h, &a, &s, &p, &k, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], certificate: &k [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], count: int, command: &c [byte], input: &d [byte], packet: int, terminal: &t [byte], opts: &o [int]) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write, poll] int {
+fn dial[&i, &n, &h, &a, &s, &p, &k, &u, &e, &l, &m, &c, &d, &t, &o](io: &!i Io, net: &n Net(""), heap: &!h Heap, address: &a [byte], port: int, seed: &s [byte], public: &p [byte], certificate: &k [byte], user: &u [byte], entropy: &e [byte], pq: int, list: &l [byte], counts: &m [int], command: &c [byte], input: &d [byte], packet: int, terminal: &t [byte], opts: &o [int]) -> [io_write, err_write, heap, net_out(""), conn_read, conn_write, poll] int {
     var status = 255;
     match tcp_connect(net, address, port) {
         Dialed::Ok(c) => {
@@ -420,12 +475,13 @@ fn dial[&i, &n, &h, &a, &s, &p, &k, &u, &e, &l, &c, &d, &t, &o](io: &!i Io, net:
                             if opts[4] == 1 {
                                 given = seed[0..0];
                             }
-                            var ended = ssh.start_with(contents(iw), contents(bw), given, public, certificate, user, entropy, pq);
+                            // A CA for the server's name: ask for a host certificate.
+                            var ended = ssh.start_hosts(contents(iw), contents(bw), given, public, certificate, user, entropy, pq, counts[1] > 0);
                             if ended == 0 {
                                 ended = begin(contents(iw), contents(bw), command, terminal, opts);
                             }
                             if ended == 0 {
-                                ended = session(io, ch, contents(iw), contents(bw), list, count, contents(qw), input, runs, len(terminal) > 0, seed, public);
+                                ended = session(io, ch, contents(iw), contents(bw), list, counts, address, contents(qw), input, runs, len(terminal) > 0, seed, public);
                             }
                             let exit = ssh.exit_status(contents(iw));
                             let exchanges = ssh.exchanges(contents(iw), contents(bw));
@@ -500,7 +556,6 @@ fn input_cap() -> [] int {
 fn main(world: World) -> [] int {
     let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
     release(ffi);
-    release(clock);
     release(signals);
     release(exec);
     release(tty);
@@ -596,7 +651,8 @@ fn main(world: World) -> [] int {
                         let public = alloc_slice[r](32, byte_of(0));
                         let entropy = alloc_slice[r](33, byte_of(0));
                         let text = alloc_slice[r](16384, byte_of(0));
-                        let list = alloc_slice[r](1024, byte_of(0));
+                        let list = alloc_slice[r](3 * trust_room(), byte_of(0));
+                        let counts = alloc_slice[r](4, 0);
                         let name = alloc_slice[r](64, byte_of(0));
                         let hashed = alloc_slice[r](1, 0);
                         let command = alloc_slice[r](ssh.command_cap(), byte_of(0));
@@ -613,7 +669,6 @@ fn main(world: World) -> [] int {
                             at = at + len(arg(g, c));
                             c = c + 1;
                         }
-                        var count = 0;
                         borrow fs as &f in {
                             if fs_read(f, arg(g, 4), seed) != 32 {
                                 io.error_all(i, "ssh: the user key file must hold exactly 32 bytes\n");
@@ -642,14 +697,20 @@ fn main(world: World) -> [] int {
                                     status = 255;
                                 } else {
                                     let n = known.name_of(arg(g, 1), number_of(arg(g, 2)), name);
-                                    count = known.keys_for(text[0..got], name[0..n], list, hashed);
-                                    if count == 0 && hashed[0] > 0 {
+                                    let room = trust_room();
+                                    counts[0] = known.keys_for(text[0..got], name[0..n], list[0..room], hashed);
+                                    counts[1] = known.cas_for(text[0..got], name[0..n], list[room..2 * room], hashed);
+                                    counts[2] = known.revoked_for(text[0..got], name[0..n], list[2 * room..3 * room], hashed);
+                                    if counts[0] + counts[1] == 0 && hashed[0] > 0 {
                                         io.error_all(i, "ssh: the known hosts file has hashed names, which this cannot read\n");
                                     }
                                 }
                             }
                         }
                         if status == 0 {
+                            borrow clock as &k in {
+                                counts[3] = clock_unix_ms(k) / 1000;
+                            }
                             ed25519.public_key_from_seed(seed[0..32], public);
                             borrow mut heap as &!h in {
                                 let inputb = box_slice(h, input_cap() + 1, byte_of(0));
@@ -670,7 +731,7 @@ fn main(world: World) -> [] int {
                                             if terminal_at > 0 {
                                                 terminal = arg(g, terminal_at);
                                             }
-                                            status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, certificate[0..certificate_len], arg(g, 5), entropy[0..32], pq, list, count, command[0..at], contents(dw)[0..input_len], packet, terminal, opts);
+                                            status = dial(i, n, h, arg(g, 1), number_of(arg(g, 2)), seed[0..32], public, certificate[0..certificate_len], arg(g, 5), entropy[0..32], pq, list, counts, command[0..at], contents(dw)[0..input_len], packet, terminal, opts);
                                         }
                                     }
                                 }
@@ -686,6 +747,7 @@ fn main(world: World) -> [] int {
         flush_out(i);
     }
     release(net);
+    release(clock);
     release(heap);
     release(fs);
     release(args);

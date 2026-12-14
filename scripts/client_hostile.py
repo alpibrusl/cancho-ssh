@@ -32,6 +32,8 @@ REKEY = ["--rekey", "16384", "--input", "LINES"]
 CERT = ["--certificate", "CERT"]
 
 TOO_LARGE_OR_MAC = ("ssh-packet-too-large", "ssh-bad-mac")
+# A server that offers a host certificate (made for its key by `ssh-keygen -s -h`) before its plain key.
+HOSTCERT = {"host_keys": "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519", "host_cert": True}
 CASES = [
     ("an honest server, the hybrid", {}, "offer", None),
     ("an honest server, curve25519-sha256", {"kex": CURVE}, "offer", None),
@@ -118,6 +120,18 @@ CASES = [
     ("a key with a seed and no certificate: ext-info-c not offered, not bound", {"hostbound": True}, "offer", None),
     ("EXT_INFO twice after NEWKEYS", {"hostbound": True, "lies": {"ext_info_twice"}, "args": ["--signer"]}, "offer", "ssh-unexpected-message"),
     ("EXT_INFO after the login", {"hostbound": True, "lies": {"ext_info_late"}, "args": ["--signer"]}, "offer", "ssh-unexpected-message"),
+    # Slice d (cancho-os docs/ssh-certificates.md 7.4): a host certificate, trusted by a `@cert-authority` line.
+    ("an honest server with a host certificate", dict(HOSTCERT), "offer", None),
+    ("an honest server with a host certificate, curve25519-sha256", dict(HOSTCERT, kex=CURVE), "offer", None),
+    ("a host certificate bound to the host, signed by the host", dict(HOSTCERT, hostbound=True, args=["--signer"]), "offer", None),
+    ("a host certificate across a re-key this side starts", dict(HOSTCERT, args=REKEY), "offer", None),
+    ("a re-key by another certificate of the same key", dict(HOSTCERT, lies={"kexinit_in_login", "rekey_other_cert"}), "offer", "ssh-host-key-refused"),
+    ("a host certificate that does not parse", dict(HOSTCERT, lies={"cert_garbage"}), "offer", "ssh-decode"),
+    ("a host certificate longer than 1,024 bytes", dict(HOSTCERT, lies={"cert_too_long"}), "offer", "ssh-decode"),
+    ("a plain key where a certificate was agreed", dict(HOSTCERT, lies={"cert_plain"}), "offer", "ssh-decode"),
+    ("a certificate where a plain key was agreed", dict(HOSTCERT, plain_known=True), "offer", "ssh-decode"),
+    ("a host certificate's exchange signed by another key", dict(HOSTCERT, lies={"sig_other_key"}), "offer", "ssh-bad-host-signature"),
+    ("a host certificate whose CA the known hosts file revokes", dict(HOSTCERT, revoke_ca=True), "offer", "ssh-host-key-refused"),
 ]
 
 # What an honest end looks like, for each case that has one: the exit status, what the output ends with, and what must
@@ -150,6 +164,11 @@ ENDS = {
     "a certificate bound to the host, signed by the host": {"log": "bound to this host", "err": "ssh: signed, bound to the server"},
     "a certificate bound to the host, signed by the client": {"log": "bound to this host"},
     "a key with a seed and no certificate: ext-info-c not offered, not bound": {"absent": "ext-info-c"},
+    "an honest server with a host certificate": {"err": "ssh: host certificate accepted\n"},
+    "an honest server with a host certificate, curve25519-sha256": {"err": "ssh: host certificate accepted\n"},
+    "a host certificate bound to the host, signed by the host": {"log": "bound to this host", "err": "ssh: signed, bound to the server"},
+    "a host certificate across a re-key this side starts": {"log": "re-keyed by the client", "out": LINES + b"ran echo hello\n",
+                                                            "err": "key exchanges: "},
 }
 
 
@@ -190,6 +209,23 @@ def main():
         out.write(base64.b64decode(f.read().split()[1]))
     with open(ca_file + ".pub") as f:
         ca_public = base64.b64decode(f.read().split()[1])[19:51]
+    # Slice d: a CA of hosts; `host_certs` makes two certificates of a server's key by it.
+    host_ca = os.path.join(work, "host_ca")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", host_ca], check=True)
+    with open(host_ca + ".pub") as f:
+        host_ca_line = " ".join(f.read().split()[:2])
+
+    def host_certs(server):
+        pub = os.path.join(work, "host.pub")
+        with open(pub, "wb") as f:
+            f.write(server.key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH))
+        blobs = []
+        for serial in ("9", "10"):
+            subprocess.run(["ssh-keygen", "-q", "-s", host_ca, "-h", "-I", "host:test", "-n", "127.0.0.1", "-V", "-1m:+1h",
+                            "-z", serial, pub], check=True, capture_output=True)
+            with open(os.path.join(work, "host-cert.pub")) as f:
+                blobs.append(base64.b64decode(f.read().split()[1]))
+        server.host_cert, server.host_cert2 = blobs
     for name, options, pq, tag in CASES:
         options = dict(options)
         if options.get("ca"):
@@ -198,11 +234,21 @@ def main():
         lies = set(options.pop("lies", set()))
         stranger = "stranger" in lies
         lies.discard("stranger")
+        with_cert = options.pop("host_cert", False)
+        plain_known = options.pop("plain_known", False)
+        revoke_ca = options.pop("revoke_ca", False)
         server = Liar(lies=lies, **options)
         known = os.path.join(work, "known")
         public = server.host_public if not stranger else os.urandom(32)
         with open(known, "w") as f:
-            f.write("[127.0.0.1]:%d %s\n" % (server.port, key_line(public)))
+            if with_cert:
+                host_certs(server)
+            if with_cert and not plain_known:
+                f.write("@cert-authority * %s\n" % host_ca_line)
+                if revoke_ca:
+                    f.write("@revoked * %s\n" % host_ca_line)
+            else:
+                f.write("[127.0.0.1]:%d %s\n" % (server.port, key_line(public)))
         files = {"LINES": lines, "TYPED": typed, "CERT": cert}
         args = [files.get(a, a) for a in args]
         command = [] if "--shell" in args else ["--", "echo hello"]

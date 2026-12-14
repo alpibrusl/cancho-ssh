@@ -120,7 +120,9 @@ fn test_the_client_places_are_apart_and_zero_on_a_server() -> [] int {
     test.assert_eq(slot.b_exchange_signature(), slot.b_mlkem_seed() + 64);
     test.assert_eq(slot.b_certificate_len(), slot.b_exchange_signature() + 64);
     test.assert_eq(slot.b_certificate(), slot.b_certificate_len() + 4);
-    test.assert_eq(slot.fixed_len(), slot.b_certificate() + slot.certificate_cap());
+    test.assert_eq(slot.b_peer_certificate_len(), slot.b_certificate() + slot.certificate_cap());
+    test.assert_eq(slot.b_peer_certificate(), slot.b_peer_certificate_len() + 4);
+    test.assert_eq(slot.fixed_len(), slot.b_peer_certificate() + slot.host_certificate_cap());
     region r {
         let ints = alloc_slice[r](ssh.ints_len(), 5);
         let bytes = alloc_slice[r](bytes_len(), byte_of(5));

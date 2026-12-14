@@ -77,7 +77,8 @@ no forwarding, no SFTP. A client that shares no algorithm is refused and told wh
 [`docs/client.md`](docs/client.md), logs in with one Ed25519 key, the hybrid included, runs one command or a shell,
 with a terminal if asked, and re-keys, on the bare target too. It can present an OpenSSH user certificate, leave the
 signing to its host, which then never lends it the key, and bind the login to the server (`publickey-hostbound`,
-slice 7). [`docs/certificates.md`](docs/certificates.md): `ssh_cert` reads, checks and makes Ed25519
+slice 7). It asks for a server's host certificate when its host wants one, and hands it over to be judged by the CAs
+the host trusts (slice d; `examples/ssh` reads `@cert-authority` and `@revoked`). [`docs/certificates.md`](docs/certificates.md): `ssh_cert` reads, checks and makes Ed25519
 certificates, byte for byte what `ssh-keygen -s` writes. cancho-os's program around the client
 ([`ssh-client.md`](https://github.com/alpibrusl/cancho-os/blob/main/docs/ssh-client.md)) asks and keeps hosts' keys
 (`known`), and runs a command on a host it trusts (`ssh`), in QEMU; agents' grants are not built.

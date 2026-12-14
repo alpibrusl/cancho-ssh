@@ -2,10 +2,13 @@ edition 7;
 module ssh_known;
 import sshd_keys as keys;
 
-// `ssh_known` -- OpenSSH's `known_hosts`, as far as `examples/ssh` reads it (`docs/client.md` section 12, decision 4):
-// `<names> ssh-ed25519 <base64> [comment]`, the names separated by commas, a port other than 22 written
-// `[address]:port`. Only plain names and Ed25519 keys are read. A hashed name (`|1|...`) cannot be matched without
-// HMAC-SHA1, which this does not have: it is counted, so that a refusal can say why.
+// `ssh_known` -- OpenSSH's `known_hosts`, as far as `examples/ssh` reads it (`docs/client.md` section 12, decision 4,
+// and `docs/certificates.md` for the markers): `[@cert-authority|@revoked] <patterns> ssh-ed25519 <base64> [comment]`,
+// the patterns separated by commas, a port other than 22 written `[address]:port`. The patterns are OpenSSH's
+// (`match_hostname`): `*` and `?`, letters compared without case, and a pattern that begins with `!` refuses the
+// line to every name it matches. Only Ed25519 keys are read; a line with another marker is passed over, as OpenSSH
+// does. A hashed name (`|1|...`) cannot be matched without HMAC-SHA1, which this does not have: it is counted, so
+// that a refusal can say why.
 
 // The name OpenSSH looks up for `address` and `port`, into `out` (at least 64 bytes); answers its length.
 pub fn name_of[&a, &o](address: &a [byte], port: int, out: &!o [byte]) -> [] int {
@@ -35,38 +38,99 @@ pub fn name_of[&a, &o](address: &a [byte], port: int, out: &!o [byte]) -> [] int
     return n + digits;
 }
 
-// Is `name` one of the comma-separated names of `names`?
-fn named[&s, &n](names: &s [byte], name: &n [byte]) -> [] bool {
-    var found = false;
+fn lower(c: int) -> [] int {
+    if c >= 'A' && c <= 'Z' {
+        return c + 32;
+    }
+    return c;
+}
+
+// Does `name` match the one pattern `pat` (`*` any run of bytes, `?` any one byte)?
+fn glob[&p, &n](pat: &p [byte], name: &n [byte]) -> [] bool {
+    var pi = 0;
+    var ni = 0;
+    var star = -1;
+    var mark = 0;
+    var result = true;
+    var going = true;
+    while going && ni < len(name) {
+        if pi < len(pat) && int_of(pat[pi]) == '*' {
+            star = pi;
+            mark = ni;
+            pi = pi + 1;
+        } else if pi < len(pat) && (int_of(pat[pi]) == '?' || lower(int_of(pat[pi])) == lower(int_of(name[ni]))) {
+            pi = pi + 1;
+            ni = ni + 1;
+        } else if star >= 0 {
+            pi = star + 1;
+            mark = mark + 1;
+            ni = mark;
+        } else {
+            result = false;
+            going = false;
+        }
+    }
+    if result {
+        while pi < len(pat) && int_of(pat[pi]) == '*' {
+            pi = pi + 1;
+        }
+        result = pi == len(pat);
+    }
+    return result;
+}
+
+// OpenSSH's `match_hostname` of `name` against the comma-separated `patterns`: 1 if a pattern matches and none of the
+// `!` ones does, -1 if a `!` one matches, 0 otherwise.
+pub fn matches[&s, &n](patterns: &s [byte], name: &n [byte]) -> [] int {
+    var result = 0;
     var from = 0;
     var i = 0;
-    while i <= len(names) && !found {
-        var at_end = i == len(names);
+    while i <= len(patterns) && result >= 0 {
+        var at_end = i == len(patterns);
         if !at_end {
-            at_end = int_of(names[i]) == ',';
+            at_end = int_of(patterns[i]) == ',';
         }
         if at_end {
-            if i - from == len(name) {
-                var same = true;
-                var k = 0;
-                while k < len(name) {
-                    if int_of(names[from + k]) != int_of(name[k]) {
-                        same = false;
-                    }
-                    k = k + 1;
+            if i > from && int_of(patterns[from]) == '!' {
+                if glob(patterns[from + 1..i], name) {
+                    result = -1;
                 }
-                found = same;
+            } else if i > from && glob(patterns[from..i], name) {
+                result = 1;
             }
             from = i + 1;
         }
         i = i + 1;
     }
-    return found;
+    return result;
 }
 
-// The Ed25519 keys `text` lists for `name`, into `list`, 32 bytes each; answers how many. `hashed[0]` is set to how
-// many lines had a hashed name.
-pub fn keys_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
+// The end of the word of `text` that begins at `at`, before `end`.
+fn word_end[&t](text: &t [byte], at: int, end: int) -> [] int {
+    var k = at;
+    while k < end && int_of(text[k]) != ' ' && int_of(text[k]) != '\t' {
+        k = k + 1;
+    }
+    return k;
+}
+
+fn same[&x, &y](x: &x [byte], y: &y [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var k = 0;
+    while k < len(x) {
+        if int_of(x[k]) != int_of(y[k]) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// The Ed25519 keys of the lines of `text` marked `marker` (empty for none: a host's own keys) whose patterns match
+// `name`, into `list`, 32 bytes each; answers how many. `hashed[0]` is set to how many lines had a hashed name.
+pub fn marked[&t, &m, &n, &l, &h](text: &t [byte], marker: &m [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
     var count = 0;
     var at = 0;
     hashed[0] = 0;
@@ -75,18 +139,44 @@ pub fn keys_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byt
         while end < len(text) && int_of(text[end]) != '\n' {
             end = end + 1;
         }
-        var space = at;
-        while space < end && int_of(text[space]) != ' ' {
-            space = space + 1;
+        var w = at;
+        while w < end && (int_of(text[w]) == ' ' || int_of(text[w]) == '\t') {
+            w = w + 1;
         }
-        if space > at && space < end {
-            if int_of(text[at]) == '|' {
+        var mark = text[w..w];
+        if w < end && int_of(text[w]) == '@' {
+            let me = word_end(text, w, end);
+            mark = text[w..me];
+            w = me;
+            while w < end && (int_of(text[w]) == ' ' || int_of(text[w]) == '\t') {
+                w = w + 1;
+            }
+        }
+        let space = word_end(text, w, end);
+        if space > w && space < end {
+            if int_of(text[w]) == '|' {
                 hashed[0] = hashed[0] + 1;
-            } else if named(text[at..space], name) && count * 32 + 32 <= len(list) {
+            } else if same(mark, marker) && matches(text[w..space], name) == 1 && count * 32 + 32 <= len(list) {
                 count = count + keys.read(text[space + 1..end], list[count * 32..len(list)]);
             }
         }
         at = end + 1;
     }
     return count;
+}
+
+// The host's own keys: the lines with no marker.
+pub fn keys_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
+    return marked(text, "", name, list, hashed);
+}
+
+// The CAs trusted to certify the host (`@cert-authority`).
+pub fn cas_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
+    return marked(text, "@cert-authority", name, list, hashed);
+}
+
+// The keys never to be accepted for the host (`@revoked`): as its key, as the key its certificate certifies, or as
+// the CA that signed that certificate.
+pub fn revoked_for[&t, &n, &l, &h](text: &t [byte], name: &n [byte], list: &!l [byte], hashed: &!h [int]) -> [] int {
+    return marked(text, "@revoked", name, list, hashed);
 }
